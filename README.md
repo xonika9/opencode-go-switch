@@ -57,7 +57,7 @@ Clients that do not render plugin toasts show nothing on a switch; the `go_accou
 
 - **OpenCode 2.3.0 or newer.** The plugin is built and tested against the 2.3.0 plugin API, with `@opencode/plugin` `>=2.3.0 <3` and `effect` as peer dependencies.
 - **One or more OpenCode Go key credentials.** One is enough to report status; two or more are needed to switch.
-- **Bun**, for development, tests, and building a local clone. OpenCode runs the plugin itself.
+- **Bun 1.2 or newer**, for development, tests, and building a local clone. OpenCode runs the plugin itself.
 
 For Pi, see [Pi](#pi).
 

@@ -52,6 +52,10 @@ Shared defaults from the `x9-context-files-generator` template. Repository-speci
 - After a check fails, run the failing check and checks affected by its fix. Repeat a previously passing check when the change could invalidate its result or the project requires a fresh run.
 - Keep code comments focused on non-obvious reasons, invariants, and workarounds. Preserve license notices and useful API documentation; avoid narrating the code.
 
+### Local
+
+- When changing request/response hooks, retry logic, or usage timeouts, read `docs/performance/README.md` for the local measurement harness and latency guards (`limitUsageBudgetMs`, `usageTimeoutMs`, request-template release).
+
 <!-- x9-context-files-generator:execution:end -->
 
 <!-- x9-context-files-generator:documentation:start -->
