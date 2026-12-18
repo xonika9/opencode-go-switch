@@ -1,7 +1,7 @@
 import { createSwitcher } from "../src/switcher.ts";
 import type { Switcher, SwitcherOptions } from "../src/switcher.ts";
 import type { Usage, UsageWindow } from "../src/types.ts";
-import type { UsageResult } from "../src/usage.ts";
+import type { CredentialMetadata, UsageCredential, UsageResult } from "../src/usage.ts";
 
 export const T0 = Date.parse("2026-11-18T12:00:00.000Z");
 export const MINUTE = 60_000;
@@ -49,12 +49,14 @@ export interface FakeAccount {
   readonly label: string;
   readonly key: string;
   readonly disabled?: boolean;
+  readonly metadata?: CredentialMetadata;
 }
 
 export interface SentRequest {
   readonly url: string;
   readonly method: string;
   readonly key: string | null;
+  readonly headers: Headers;
   readonly body: string;
   readonly redirect: RequestRedirect;
 }
@@ -95,11 +97,17 @@ export interface Harness {
   setNow(value: number): void;
   now(): number;
   addAccount(account: FakeAccount): void;
+  setKey(accountID: string, key: string, metadata?: CredentialMetadata): void;
 }
 
 export function createHarness(input: HarnessOptions): Harness {
   const accounts = input.accounts.map((account) => ({ ...account }));
-  const keys = new Map(accounts.map((account) => [account.id, account.key] as const));
+  const credentials = new Map<string, UsageCredential>(
+    accounts.map((account) => [
+      account.id,
+      account.metadata === undefined ? { key: account.key } : { key: account.key, metadata: account.metadata },
+    ]),
+  );
   const usageResults = new Map<string, UsageResult>(Object.entries(input.usage ?? {}));
   const sent: SentRequest[] = [];
   const activated: string[] = [];
@@ -132,8 +140,7 @@ export function createHarness(input: HarnessOptions): Harness {
     resolveKey: async (accountID) => {
       if (input.resolveThrows === true) throw new Error("credential store exploded");
       if (input.unresolvable?.includes(accountID) === true) return undefined;
-      const key = keys.get(accountID);
-      return key === undefined ? undefined : { key };
+      return credentials.get(accountID);
     },
     readUsage: async (credential) => {
       if (input.usageThrows === true) throw new Error("usage endpoint exploded");
@@ -167,6 +174,7 @@ export function createHarness(input: HarnessOptions): Harness {
         url: request.url,
         method: request.method,
         key: keyOf(request.headers),
+        headers: new Headers(request.headers),
         body: await copy.text(),
         redirect: request.redirect,
       });
@@ -189,7 +197,20 @@ export function createHarness(input: HarnessOptions): Harness {
     now: () => now,
     addAccount: (account) => {
       accounts.push({ ...account });
-      keys.set(account.id, account.key);
+      credentials.set(
+        account.id,
+        account.metadata === undefined ? { key: account.key } : { key: account.key, metadata: account.metadata },
+      );
+    },
+    setKey: (accountID, key, metadata) => {
+      const account = accounts.find((entry) => entry.id === accountID);
+      if (account !== undefined) {
+        account.key = key;
+        if (metadata !== undefined) account.metadata = metadata;
+      }
+      const existing = credentials.get(accountID);
+      const nextMetadata = metadata === undefined ? existing?.metadata : metadata;
+      credentials.set(accountID, nextMetadata === undefined ? { key } : { key, metadata: nextMetadata });
     },
   };
 }

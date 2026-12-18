@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   anyWindowLimited,
   causeOf,
@@ -64,6 +65,7 @@ export interface RetryInput {
 
 interface RequestState {
   accountID: string;
+  digest: Buffer;
   tried: Set<string>;
   /** Unread copy of the body, taken before OpenCode sends the request. */
   template: Request | undefined;
@@ -79,17 +81,31 @@ const RESTORED = "restored from storage";
 
 /** Headers that carry the bare key: Anthropic's and Google's. */
 const KEY_HEADERS = ["x-api-key", "x-goog-api-key"] as const;
+const ORG_HEADER = "x-opencode-org-id";
+
+function validOrgID(credential: UsageCredential): string | null {
+  const raw = credential.metadata?.orgID;
+  if (typeof raw !== "string") return null;
+  if (/[\r\n\0]|[^\x00-\xff]/.test(raw)) return null;
+  const trimmed = raw.trim();
+  return trimmed === "" ? null : trimmed;
+}
 
 /**
  * Puts the key on the request in whichever header the caller already uses, so the provider keeps
- * accepting it and no other account's key stays behind. A request with none of them gets an
- * authorization header.
+ * accepting it and no other account's key stays behind. Also sets or clears `x-opencode-org-id`
+ * from the target credential so an org header never leaks across switched accounts.
  */
-function withKey(request: Request, key: string, redirect?: RequestRedirect): Request {
+function withKey(request: Request, credential: UsageCredential, redirect?: RequestRedirect): Request {
   const headers = new Headers(request.headers);
   const used = KEY_HEADERS.filter((name) => headers.has(name));
-  for (const name of used) headers.set(name, key);
-  if (used.length === 0 || headers.has("authorization")) headers.set("authorization", `Bearer ${key}`);
+  for (const name of used) headers.set(name, credential.key);
+  if (used.length === 0 || headers.has("authorization")) {
+    headers.set("authorization", `Bearer ${credential.key}`);
+  }
+  const orgID = validOrgID(credential);
+  if (orgID !== null) headers.set(ORG_HEADER, orgID);
+  else headers.delete(ORG_HEADER);
   const init: RequestInit = redirect === undefined ? { headers } : { headers, redirect };
   return new Request(request, init);
 }
@@ -118,6 +134,9 @@ export function createSwitcher(deps: SwitcherDeps) {
   let deciding: Promise<unknown> = Promise.resolve();
   let starting: Promise<void> | null = null;
   const requests = new WeakMap<Request, RequestState>();
+  const digestSecret = randomBytes(32);
+  /** Per-switcher in-memory HMAC digests by account id (`null` means previously missing/empty). */
+  const keyDigests = new Map<string, Buffer | null>();
 
   const find = (id: string | null): Account | undefined =>
     id === null ? undefined : accounts.find((account) => account.id === id);
@@ -126,16 +145,65 @@ export function createSwitcher(deps: SwitcherDeps) {
     return find(current);
   }
 
+  function keyDigest(key: string): Buffer {
+    return createHmac("sha256", digestSecret).update(key).digest();
+  }
+
+  function sameDigest(a: Buffer | null | undefined, b: Buffer): boolean {
+    return a !== undefined && a !== null && a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  function resetAccountState(account: Account): void {
+    account.usage = null;
+    account.checkedAt = null;
+    account.invalidKey = false;
+    account.cooldownUntil = null;
+  }
+
+  function syncKeyDigest(account: Account, digest: Buffer): boolean {
+    const previous = keyDigests.get(account.id);
+    keyDigests.set(account.id, digest);
+    if (previous === undefined || sameDigest(previous, digest)) return false;
+    resetAccountState(account);
+    return true;
+  }
+
   async function syncAccounts(): Promise<void> {
     const infos = await deps.loadAccounts();
     const previous = new Map(accounts.map((account) => [account.id, account] as const));
+    const active = new Set<string>();
     accounts = infos.map((info) => {
+      active.add(info.id);
       const before = previous.get(info.id);
       if (before === undefined) return createAccount(info);
       before.label = info.label;
       before.disabled = info.disabled;
       return before;
     });
+    for (const id of keyDigests.keys()) {
+      if (!active.has(id)) keyDigests.delete(id);
+    }
+  }
+
+  async function detectKeyRotations(targets: readonly Account[] = accounts): Promise<boolean> {
+    let rotated = false;
+    await Promise.all(
+      targets.map(async (account) => {
+        let credential: UsageCredential | undefined;
+        try {
+          credential = await deps.resolveKey(account.id);
+        } catch {
+          return;
+        }
+        if (credential === undefined || credential.key === "") {
+          keyDigests.set(account.id, null);
+          markInvalid(account.id);
+          return;
+        }
+        if (syncKeyDigest(account, keyDigest(credential.key))) rotated = true;
+      }),
+    );
+    return rotated;
   }
 
   function recordUsage(account: Account, usage: Usage, now: number): void {
@@ -161,21 +229,25 @@ export function createSwitcher(deps: SwitcherDeps) {
           return;
         }
         if (credential === undefined || credential.key === "") {
-          account.invalidKey = true;
+          keyDigests.set(account.id, null);
+          markInvalid(account.id);
           account.checkedAt = now;
           return;
         }
+        const digest = keyDigest(credential.key);
+        syncKeyDigest(account, digest);
         let result: UsageResult;
         try {
           result = await deps.readUsage(credential);
         } catch {
           result = { type: "unavailable" };
         }
+        if (!sameDigest(keyDigests.get(account.id), digest)) return;
         account.checkedAt = now;
         if (result.type === "usage") {
           recordUsage(account, result.usage, now);
         } else if (result.type === "invalid-key") {
-          account.invalidKey = true;
+          markInvalid(account.id);
         }
       }),
     );
@@ -254,7 +326,9 @@ export function createSwitcher(deps: SwitcherDeps) {
 
   function markInvalid(id: string | null): void {
     const account = find(id);
-    if (account !== undefined) account.invalidKey = true;
+    if (account === undefined) return;
+    account.invalidKey = true;
+    account.usage = null;
   }
 
   async function keyFor(id: string): Promise<UsageCredential | undefined> {
@@ -265,10 +339,13 @@ export function createSwitcher(deps: SwitcherDeps) {
       // A store that failed to answer says nothing about the key itself.
       return undefined;
     }
+    const account = find(id);
     if (credential === undefined || credential.key === "") {
+      if (account !== undefined) keyDigests.set(account.id, null);
       markInvalid(id);
       return undefined;
     }
+    if (account !== undefined) syncKeyDigest(account, keyDigest(credential.key));
     return credential;
   }
 
@@ -293,11 +370,18 @@ export function createSwitcher(deps: SwitcherDeps) {
    * Applies a 429/402 to one account. Returns false when a fresh usage read says the account still
    * has headroom in every window (so the limit was not ours and the response should stand).
    */
-  async function noteLimit(id: string | null, response: Response, reads: LimitReads): Promise<boolean> {
+  async function noteLimit(
+    id: string | null,
+    response: Response,
+    reads: LimitReads,
+    requestDigest?: Buffer,
+  ): Promise<boolean> {
     const account = find(id);
     if (account === undefined) return true;
     const credential = await keyFor(account.id);
     if (credential === undefined) return true;
+    const digest = keyDigest(credential.key);
+    if (requestDigest !== undefined && !sameDigest(digest, requestDigest)) return true;
     const now = deps.now();
     // Once the endpoint has timed out in this request, the next account would only wait out the same
     // budget before reaching the same cooldown, so it goes there directly.
@@ -306,6 +390,7 @@ export function createSwitcher(deps: SwitcherDeps) {
       : await readUsageBounded(credential, () => {
           reads.slow = true;
         });
+    if (!sameDigest(keyDigests.get(account.id), digest)) return true;
     if (result.type === "usage") {
       recordUsage(account, result.usage, now);
       if (exhaustedWindow(result.usage, now) !== null) {
@@ -318,7 +403,7 @@ export function createSwitcher(deps: SwitcherDeps) {
       // unexplained limit rather than leaving the request on it.
     }
     if (result.type === "invalid-key") {
-      account.invalidKey = true;
+      markInvalid(account.id);
       return true;
     }
     const wait = retryAfterMs(response.headers.get("retry-after"), now);
@@ -415,6 +500,9 @@ export function createSwitcher(deps: SwitcherDeps) {
       await api.init();
       if (!(await refreshIfStale())) {
         await syncAccounts().catch(() => undefined);
+        if (await detectKeyRotations()) {
+          await refreshIfStale();
+        }
       }
 
       const wanted = label?.trim();
@@ -436,14 +524,23 @@ export function createSwitcher(deps: SwitcherDeps) {
           if (chosen !== undefined && usableAsCurrent(chosen, deps.now())) {
             account = chosen;
           } else {
-            const picked = pickNext(accounts, deps.now());
+            let picked = pickNext(accounts, deps.now());
+            if (picked === undefined) {
+              await detectKeyRotations();
+              picked = pickNext(accounts, deps.now());
+            }
             if (picked === undefined) return;
             await switchTo(picked, STARTUP, STARTUP);
             account = picked;
           }
         } else {
-          const now = deps.now();
-          const state = classify(account, now);
+          let now = deps.now();
+          let state = classify(account, now);
+          if (!isUsable(state)) {
+            await detectKeyRotations();
+            now = deps.now();
+            state = classify(account, now);
+          }
           if (isUsable(state)) {
             currentReason = state.kind === "eligible" ? STICKY : STICKY_UNKNOWN;
           } else {
@@ -455,11 +552,16 @@ export function createSwitcher(deps: SwitcherDeps) {
           }
         }
 
+        const beforeCheckedAt = account.checkedAt;
         const credential = await keyFor(account.id);
         if (credential === undefined) return;
-        const replaced = withKey(input.request, credential.key);
+        if (beforeCheckedAt !== null && account.checkedAt === null && currentReason === STICKY) {
+          currentReason = STICKY_UNKNOWN;
+        }
+        const replaced = withKey(input.request, credential);
         requests.set(replaced, {
           accountID: account.id,
+          digest: keyDigest(credential.key),
           tried: new Set([account.id]),
           template: replaced.body === null ? undefined : cloneRequest(replaced),
         });
@@ -484,6 +586,7 @@ export function createSwitcher(deps: SwitcherDeps) {
           if (base === undefined) return;
           const tried = new Set<string>(state?.tried ?? []);
           let accountID = state?.accountID ?? current;
+          let digest = state?.digest;
           const reads: LimitReads = { slow: false };
 
           for (let step = 0; step <= accounts.length; step++) {
@@ -492,9 +595,11 @@ export function createSwitcher(deps: SwitcherDeps) {
               return;
             }
             if (response.status === 401) {
-              markInvalid(accountID);
+              if (digest === undefined || (accountID !== null && sameDigest(keyDigests.get(accountID), digest))) {
+                markInvalid(accountID);
+              }
             } else if (response.status === 429 || response.status === 402) {
-              if (!(await noteLimit(accountID, response, reads))) {
+              if (!(await noteLimit(accountID, response, reads, digest))) {
                 if (response !== first) input.response = response;
                 return;
               }
@@ -514,6 +619,7 @@ export function createSwitcher(deps: SwitcherDeps) {
               ) {
                 return active;
               }
+              await detectKeyRotations(accounts.filter((account) => !tried.has(account.id)));
               const next = pickNext(accounts, now, tried);
               if (next === undefined) return undefined;
               const failed = find(accountID);
@@ -530,9 +636,10 @@ export function createSwitcher(deps: SwitcherDeps) {
             const template = cloneRequest(base);
             if (template === undefined) return;
             const superseded = response;
-            response = await (input.fetch ?? deps.fetch)(withKey(template, credential.key, "manual"));
+            response = await (input.fetch ?? deps.fetch)(withKey(template, credential, "manual"));
             if (superseded !== first) release(superseded);
             accountID = target.id;
+            digest = keyDigest(credential.key);
           }
         } finally {
           requests.delete(input.request);
@@ -554,7 +661,11 @@ export function createSwitcher(deps: SwitcherDeps) {
         if (status !== 429 && status !== 402) return;
         if (accounts.length === 0) return;
         const now = deps.now();
-        if (accounts.every((account) => confirmedOut(account, now))) input.decision = { retry: false };
+        if (!accounts.every((account) => confirmedOut(account, now))) return;
+        await detectKeyRotations();
+        if (accounts.every((account) => confirmedOut(account, deps.now()))) {
+          input.decision = { retry: false };
+        }
       } catch {
         return;
       }
