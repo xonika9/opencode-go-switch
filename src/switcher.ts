@@ -5,6 +5,7 @@ import {
   confirmedOut,
   exhaustedWindow,
   isUsable,
+  monthlyReset,
   pickNext,
   usableAsCurrent,
   WINDOWS,
@@ -78,9 +79,18 @@ type KeyOutcome =
 
 const STICKY = "sticky: still has headroom";
 const STICKY_UNKNOWN = "sticky: usage unknown";
-const STARTUP = "startup: earliest monthly reset";
+const STARTUP_RESET = "startup: earliest monthly reset";
+const STARTUP_ELIGIBLE = "startup: eligible";
+const STARTUP_UNKNOWN = "startup: usage unknown";
 const EXPLICIT = "explicitly selected";
 const RESTORED = "restored from storage";
+
+function startupReason(account: Account, now: number): string {
+  const state = classify(account, now);
+  if (state.kind !== "eligible") return STARTUP_UNKNOWN;
+  const reset = monthlyReset(account);
+  return reset !== null && reset > now ? STARTUP_RESET : STARTUP_ELIGIBLE;
+}
 
 /** Headers that carry the bare key: Anthropic's and Google's. */
 const KEY_HEADERS = ["x-api-key", "x-goog-api-key"] as const;
@@ -114,6 +124,7 @@ function cloneRequest(request: Request): Request | undefined {
 export function createSwitcher(deps: SwitcherDeps) {
   let accounts: Account[] = [];
   let current: string | null = null;
+  let currentLabel: string | null = null;
   let currentReason = "not chosen yet";
   let lastSwitch: LastSwitch | null = null;
   let ready: Promise<void> | null = null;
@@ -171,6 +182,19 @@ export function createSwitcher(deps: SwitcherDeps) {
       }
     }
     accounts = [...next.values()];
+    const active = currentAccount();
+    if (active !== undefined) currentLabel = active.label;
+  }
+
+  function syncAccountsBounded(): Promise<boolean> {
+    return withDeadline(
+      syncAccounts().then(
+        () => true,
+        () => false,
+      ),
+      deps.options.usageTimeoutMs,
+      () => false,
+    );
   }
 
   function recordUsage(account: Account, usage: Usage, now: number): void {
@@ -187,14 +211,7 @@ export function createSwitcher(deps: SwitcherDeps) {
 
   async function pollOnce(opts?: PollOptions): Promise<void> {
     if (!opts?.skipSync) {
-      const synced = await withDeadline(
-        syncAccounts().then(
-          () => true,
-          () => false,
-        ),
-        deps.options.usageTimeoutMs,
-        () => false,
-      );
+      const synced = await syncAccountsBounded();
       if (!synced) return;
     }
     const now = deps.now();
@@ -285,8 +302,10 @@ export function createSwitcher(deps: SwitcherDeps) {
     startupWait = null;
     startupWaitDone = false;
     const stored = await deps.loadCurrent().catch(() => undefined);
-    if (stored !== undefined && current === null && accounts.some((account) => account.id === stored)) {
-      current = stored;
+    const restored = stored === undefined || current !== null ? undefined : find(stored);
+    if (restored !== undefined) {
+      current = restored.id;
+      currentLabel = restored.label;
       currentReason = RESTORED;
     }
     return true;
@@ -338,8 +357,9 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   async function switchTo(account: Account, reason: string, cause: string): Promise<void> {
-    const previous = currentAccount()?.label ?? null;
+    const previous = currentAccount()?.label ?? currentLabel;
     current = account.id;
+    currentLabel = account.label;
     currentReason = reason;
     lastSwitch = { from: previous, to: account.label, cause, at: deps.now() };
     await runSideEffect(() => deps.saveCurrent(account.id));
@@ -602,12 +622,14 @@ export function createSwitcher(deps: SwitcherDeps) {
     /** Puts the current account's key on the request, switching first when it is known to be blocked. */
     async onRequest(input: HttpRequestInput): Promise<void> {
       try {
+        const beforeSyncEpoch = syncEpoch;
         await api.init();
+        const syncedInInit = syncEpoch !== beforeSyncEpoch;
         const tried = new Set<string>();
         let chosen: ResolvedChoice | undefined;
 
         if (currentAccount() === undefined) {
-          await awaitStartupUsage();
+          if (currentLabel === null) await awaitStartupUsage();
           chosen = await serialize(async () => {
             // Another request may have picked while this one waited; reuse its choice.
             const existing = currentAccount();
@@ -616,14 +638,34 @@ export function createSwitcher(deps: SwitcherDeps) {
               const credential = await keyFor(existing.id);
               if (credential !== undefined) return { account: existing, credential };
             }
-            const next = await pickWithKey(tried);
+            let next = await pickWithKey(tried);
+            if (next === undefined && !syncedInInit) {
+              await syncAccountsBounded();
+              const afterSync = currentAccount();
+              if (afterSync !== undefined && !tried.has(afterSync.id)) {
+                const afterState = classify(afterSync, deps.now());
+                if (isUsable(afterState)) {
+                  tried.add(afterSync.id);
+                  const credential = await keyFor(afterSync.id);
+                  if (credential !== undefined) {
+                    currentReason = afterState.kind === "eligible" ? STICKY : STICKY_UNKNOWN;
+                    return { account: afterSync, credential };
+                  }
+                }
+              }
+              next = await pickWithKey(tried);
+            }
             if (next === undefined) return undefined;
-            if (existing === undefined) {
-              await switchTo(next.account, STARTUP, STARTUP);
-            } else {
+            if (existing !== undefined) {
               const state = classify(existing, deps.now());
               const cause = isUsable(state) ? `${existing.label} key unavailable` : causeOf(existing, state);
               await switchTo(next.account, `switched: ${cause}`, cause);
+            } else if (currentLabel !== null) {
+              const cause = `${currentLabel} removed`;
+              await switchTo(next.account, `switched: ${cause}`, cause);
+            } else {
+              const reason = startupReason(next.account, deps.now());
+              await switchTo(next.account, reason, reason);
             }
             return next;
           });
@@ -649,13 +691,32 @@ export function createSwitcher(deps: SwitcherDeps) {
                 const credential = await keyFor(active.id);
                 if (credential !== undefined) return { account: active, credential };
               }
-              const next = await pickWithKey(tried);
+              let next = await pickWithKey(tried);
+              if (next === undefined && !syncedInInit) {
+                await syncAccountsBounded();
+                const afterSync = currentAccount();
+                if (afterSync !== undefined && !tried.has(afterSync.id)) {
+                  const afterState = classify(afterSync, deps.now());
+                  if (isUsable(afterState)) {
+                    tried.add(afterSync.id);
+                    const credential = await keyFor(afterSync.id);
+                    if (credential !== undefined) {
+                      currentReason = afterState.kind === "eligible" ? STICKY : STICKY_UNKNOWN;
+                      return { account: afterSync, credential };
+                    }
+                  }
+                }
+                next = await pickWithKey(tried);
+              }
               if (next === undefined) return undefined;
               const failed = active ?? initial;
               const failedState = classify(failed, deps.now());
-              const cause = isUsable(failedState)
-                ? `${failed.label} key unavailable`
-                : causeOf(failed, failedState);
+              const cause =
+                active === undefined && currentLabel !== null
+                  ? `${currentLabel} removed`
+                  : isUsable(failedState)
+                    ? `${failed.label} key unavailable`
+                    : causeOf(failed, failedState);
               await switchTo(next.account, `switched: ${cause}`, cause);
               return next;
             });
@@ -691,6 +752,7 @@ export function createSwitcher(deps: SwitcherDeps) {
           let accountID = state?.accountID ?? current;
           const tried = new Set<string>(state?.tried ?? (accountID === null ? [] : [accountID]));
           const reads: LimitReads = { slow: false };
+          let synced = false;
 
           for (;;) {
             let cause: string;
@@ -729,7 +791,12 @@ export function createSwitcher(deps: SwitcherDeps) {
                 if (credential !== undefined) return { account: active, credential };
                 activeFailed = true;
               }
-              const next = await pickWithKey(tried);
+              let next = await pickWithKey(tried);
+              if (next === undefined && !synced) {
+                synced = true;
+                await syncAccountsBounded();
+                next = await pickWithKey(tried);
+              }
               if (next === undefined) return undefined;
               let switchCause = cause;
               if (activeFailed && active !== undefined) {
@@ -769,8 +836,10 @@ export function createSwitcher(deps: SwitcherDeps) {
         const status = input.error.status;
         if (status !== 429 && status !== 402) return;
         if (accounts.length === 0) return;
-        const now = deps.now();
-        if (accounts.every((account) => confirmedOut(account, now))) input.decision = { retry: false };
+        if (!input.decision.retry) return;
+        const delay = Math.max(0, Number.isFinite(input.decision.delay) ? input.decision.delay : 0);
+        const at = deps.now() + delay;
+        if (accounts.every((account) => confirmedOut(account, at))) input.decision = { retry: false };
       } catch {
         return;
       }

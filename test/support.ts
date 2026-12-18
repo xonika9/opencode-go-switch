@@ -98,6 +98,7 @@ export interface Harness {
   readonly saved: string[];
   /** Account ids whose usage was read, in order. */
   readonly reads: string[];
+  /** Number of times `loadAccounts` was called. */
   loadCount(): number;
   setLoadAccountsFails(fails: boolean): void;
   stored(): string | undefined;

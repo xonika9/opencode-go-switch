@@ -22,7 +22,7 @@ So the plugin switches only when it has to. It keeps the account you are already
 - **Sticky while usable.** The current account stays current while it is eligible, and also while its usage is unknown and requests keep succeeding. Unknown usage is not treated as a reason to move; a failing response is.
 - **Forced switch order.** Eligible accounts come first, ordered by the earliest monthly reset. Next come eligible accounts without a usable monthly reset (none reported, or already in the past), then accounts whose usage is unknown. Ties break by label, then by id. Exhausted, cooling-down, disabled, and invalid-key accounts are never candidates.
 - **One request, one provider.** A switch re-sends the same request, with the same URL, body, model, and provider, under the next account's key. Redirects are not followed on that retry; a redirect response is handed back to OpenCode as it is.
-- **Nothing left means the original error.** When no account can carry the request, OpenCode receives the provider's original response, unchanged.
+- **Nothing left means the original error.** Before giving up on a forced switch, the plugin checks the host's account list once per request for newly connected accounts. When no account can still carry the request, OpenCode receives the provider's original response, unchanged.
 
 ## Provider responses
 
@@ -39,7 +39,7 @@ The plugin only reacts to the provider response for the `opencode-go` provider (
 
 The retry loop repeats while responses are `429`, `402`, or `401` and an untried account remains.
 
-OpenCode has its own retry for failed requests. The plugin declines it (`retry: false`) only for `429` and `402` when there is at least one account and every account is out for a confirmed reason: an exhausted window, an invalid key, or a disabled connection. Retrying would just hit the same wall. In every other case the decision is left alone, including when an account is merely cooling down or has unknown usage, because OpenCode's retry may still succeed.
+OpenCode has its own retry for failed requests. The plugin declines it (`retry: false`) only for `429` and `402` when there is at least one account and every account is still out at the scheduled retry time (`now + delay`) for a confirmed reason: an exhausted window, an invalid key, or a disabled connection. Retrying would just hit the same wall. In every other case the decision is left alone, including when an exhausted window resets before the retry fires or when an account is merely cooling down or has unknown usage, because OpenCode's retry may still succeed.
 
 ## What you see
 

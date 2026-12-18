@@ -68,8 +68,26 @@ describe("choosing an account for a request", () => {
 
     expect(keyOf(input.request.headers)).toBe(KEY_C9);
     expect(harness.stored()).toBe("c9");
-    expect(harness.notifications).toEqual([{ label: "cooper9", reason: "startup: earliest monthly reset" }]);
+    expect(harness.notifications).toEqual([{ label: "cooper9", reason: "startup: usage unknown" }]);
   }, 10_000);
+
+  test("the first request reports startup: eligible when the chosen account has no usable monthly reset", async () => {
+    const harness = createHarness({
+      accounts,
+      usage: {
+        c9: exhaustedMonthly(T0 + 4 * DAY),
+        c95: { type: "usage", usage: usage({ monthly: win(25, null) }) },
+      },
+    });
+    await harness.switcher.init();
+
+    const input = await sentWith(harness);
+
+    expect(keyOf(input.request.headers)).toBe(KEY_C95);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.notifications).toEqual([{ label: "cooper95", reason: "startup: eligible" }]);
+    expect(await harness.switcher.status()).toContain("current: cooper95 - startup: eligible");
+  });
 
   test("two first requests at once pick and announce a single account", async () => {
     const harness = createHarness({
@@ -299,6 +317,115 @@ describe("choosing an account for a request", () => {
     const second = await sentWith(harness);
     expect(await harness.switcher.status()).toContain("cooper99");
     expect(keyOf(second.request.headers)).toBe(KEY_C99);
+  });
+
+  test("discovers a newly connected account on request exhaustion even with pollIntervalMs: 0", async () => {
+    const harness = createHarness({
+      accounts: [accounts[0]!],
+      stored: "c9",
+      usage: { c9: exhaustedMonthly(T0 + 4 * DAY) },
+      options: { pollIntervalMs: 0 },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    harness.addAccount(accounts[1]!);
+    const loadsBefore = harness.loadCount();
+
+    const input = await sentWith(harness);
+
+    expect(keyOf(input.request.headers)).toBe(KEY_C95);
+    expect(keyOf(input.request.headers)).not.toBe(KEY_C9);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.activated).toEqual(["c95"]);
+    expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 monthly limit" }]);
+    expect(harness.loadCount() - loadsBefore).toBe(1);
+  });
+
+  test("removing the active account switches with its label and skips startup wait", async () => {
+    let releaseC95Poll: (() => void) | undefined;
+    let c95PollStarted: (() => void) | undefined;
+    const c95Started = new Promise<void>((resolve) => {
+      c95PollStarted = resolve;
+    });
+    let syncDone: (() => void) | undefined;
+    const removedSynced = new Promise<void>((resolve) => {
+      syncDone = resolve;
+    });
+    let loadCalls = 0;
+
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + 10 * DAY), c95: headroom(30, T0 + 20 * DAY) },
+      options: { usageTimeoutMs: 500, pollIntervalMs: 0 },
+      loadAccounts: async (fallback) => {
+        loadCalls += 1;
+        const result = fallback();
+        if (loadCalls === 2) syncDone?.();
+        return result;
+      },
+      readUsage: async (accountID, fallback) => {
+        if (accountID === "c95" && releaseC95Poll === undefined) {
+          c95PollStarted?.();
+          await new Promise<void>((resolve) => {
+            releaseC95Poll = resolve;
+          });
+        }
+        return fallback();
+      },
+    });
+    await harness.switcher.init();
+    await c95Started;
+
+    // Remove c9 and trigger a sync while startupPoll is STILL pending on c95.
+    harness.removeAccount("c9");
+    const pendingStatus = harness.switcher.status();
+    await removedSynced;
+
+    const started = Date.now();
+    const input = await sentWith(harness);
+    const elapsed = Date.now() - started;
+
+    expect(elapsed).toBeLessThan(100);
+    expect(keyOf(input.request.headers)).toBe(KEY_C95);
+    expect(keyOf(input.request.headers)).not.toBe(KEY_C9);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.activated).toEqual(["c95"]);
+    expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 removed" }]);
+
+    releaseC95Poll?.();
+    await pendingStatus;
+    const text = await harness.switcher.status();
+    expect(text).toContain("current: cooper95 - switched: cooper9 removed");
+    expect(text).toContain("last switch: cooper9 → cooper95, cooper9 removed");
+  });
+
+  test("re-enabling a disabled current account during forced-switch sync reuses it without self-switching", async () => {
+    let disabled = false;
+    const harness = createHarness({
+      accounts: [{ id: "c9", label: "cooper9", key: KEY_C9 }],
+      stored: "c9",
+      usage: { c9: headroom(10, T0 + 5 * DAY) },
+      options: { pollIntervalMs: 0 },
+      loadAccounts: async () => [{ id: "c9", label: "cooper9", disabled }],
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    // Disable the current account, sync it, then re-enable it before the next request forces a sync.
+    disabled = true;
+    await harness.switcher.refresh();
+    disabled = false;
+    const input = await sentWith(harness);
+
+    expect(keyOf(input.request.headers)).toBe(KEY_C9);
+    expect(harness.stored()).toBe("c9");
+    expect(harness.activated).toEqual([]);
+    expect(harness.notifications).toEqual([]);
+    const text = await harness.switcher.status();
+    expect(text).toContain("current: cooper9 - sticky: still has headroom");
+    expect(text).toContain("last switch: none");
   });
 });
 
@@ -538,6 +665,63 @@ describe("limits inside the response hook", () => {
     expect(harness.sent).toHaveLength(0);
   });
 
+  test("discovers a newly connected account on 429 exhaustion even with pollIntervalMs: 0", async () => {
+    const harness = createHarness({
+      accounts: [accounts[0]!],
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + 4 * DAY) },
+      options: { pollIntervalMs: 0 },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const requestInput = await sentWith(harness);
+    expect(keyOf(requestInput.request.headers)).toBe(KEY_C9);
+
+    harness.setUsage("c9", exhaustedMonthly(T0 + 4 * DAY));
+    harness.addAccount(accounts[1]!);
+
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.activated).toEqual(["c95"]);
+    expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 monthly limit" }]);
+  });
+
+  test("onResponse syncs accounts at most once per request when every discovered account also fails", async () => {
+    const harness = createHarness({
+      accounts: [accounts[0]!],
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + 4 * DAY) },
+      options: { pollIntervalMs: 0 },
+      respond: () => {
+        harness.addAccount(allAccounts[2]!);
+        return new Response("unauthorized", { status: 401 });
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const requestInput = await sentWith(harness);
+    harness.addAccount(accounts[1]!);
+
+    const first = new Response("unauthorized", { status: 401 });
+    const responseInput = { model: provider, request: requestInput.request, response: first };
+    const loadsBefore = harness.loadCount();
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response).toBe(first);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+    expect(harness.loadCount() - loadsBefore).toBe(1);
+  });
+
   test("merely cooling down or unknown accounts keep OpenCode's retry untouched", async () => {
     const harness = createHarness({ accounts, stored: "c9", usageThrows: true });
     await harness.switcher.init();
@@ -575,6 +759,47 @@ describe("limits inside the response hook", () => {
     const none = createHarness({ accounts: [] });
     await none.switcher.init();
     expect(await decide(none, 429)).toEqual(untouched);
+  });
+
+  test("onRetry evaluates confirmed exhaustion at now + delay", async () => {
+    const harness = createHarness({
+      accounts: [accounts[0]!],
+      usage: { c9: { type: "usage", usage: usage({ rolling: win(100, T0 + 10_000) }) } },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const afterReset: RetryInput = {
+      error: { status: 429 },
+      attempt: 1,
+      decision: { retry: true, delay: 15_000 },
+    };
+    await harness.switcher.onRetry(afterReset);
+    expect(afterReset.decision).toEqual({ retry: true, delay: 15_000 });
+
+    const beforeReset: RetryInput = {
+      error: { status: 429 },
+      attempt: 1,
+      decision: { retry: true, delay: 5_000 },
+    };
+    await harness.switcher.onRetry(beforeReset);
+    expect(beforeReset.decision).toEqual({ retry: false });
+
+    const invalidDelay: RetryInput = {
+      error: { status: 429 },
+      attempt: 1,
+      decision: { retry: true, delay: Number.NaN },
+    };
+    await harness.switcher.onRetry(invalidDelay);
+    expect(invalidDelay.decision).toEqual({ retry: false });
+
+    const alreadyDeclined: RetryInput = {
+      error: { status: 429 },
+      attempt: 1,
+      decision: { retry: false },
+    };
+    await harness.switcher.onRetry(alreadyDeclined);
+    expect(alreadyDeclined.decision).toEqual({ retry: false });
   });
 
   test("a limit reads the other accounts' usage again for the next decision", async () => {
