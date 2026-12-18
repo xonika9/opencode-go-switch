@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type { Provider } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -18,10 +18,23 @@ import { createSwitcher } from "./switcher.ts";
 import type { Switcher } from "./switcher.ts";
 import { DEFAULT_USAGE_URL, fetchUsage } from "./usage.ts";
 
-/** Marks the wrapped provider with the switcher behind it, across separately loaded copies of this module. */
+/** Marks the wrapped provider with the shared owner record behind it, across separately loaded copies of this module. */
 const OWNER = Symbol.for("opencode-go-switch.pi.owner");
 
-type OwnedProvider = Provider & { readonly [OWNER]?: Switcher };
+type UI = ExtensionContext["ui"];
+
+interface Session {
+  readonly switcher: Switcher;
+  readonly dispose: () => Promise<void>;
+}
+
+interface Owner {
+  readonly switcher: Switcher;
+  readonly attach: (ui: UI) => Session | undefined;
+  readonly closing: () => Promise<void> | undefined;
+}
+
+type OwnedProvider = Provider & { readonly [OWNER]?: Owner };
 
 const INACTIVE = "Go Switch is not active in this session.";
 const CONFLICT = `Go Switch is off: another extension already replaces the ${PROVIDER_ID} provider.`;
@@ -40,22 +53,24 @@ async function loadCurrent(): Promise<string | undefined> {
 
 /** Replaces the file in one step, because several Pi processes may write it. */
 async function saveCurrent(accountID: string): Promise<void> {
-  const temporary = `${statePath()}.${randomUUID()}.tmp`;
+  const target = statePath();
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  await mkdir(dirname(target), { recursive: true, mode: 0o700 });
   try {
-    await writeFile(temporary, `${JSON.stringify({ current: accountID })}\n`, { mode: 0o600 });
-    await rename(temporary, statePath());
+    await writeFile(temporary, `${JSON.stringify({ current: accountID })}\n`, { mode: 0o600, flag: "wx" });
+    await rename(temporary, target);
   } catch (error) {
-    await rm(temporary, { force: true });
+    await rm(temporary, { force: true }).catch(() => undefined);
     throw error;
   }
 }
 
 /** Pi's own provider with the switching transport underneath; catalog, protocols, and auth stay Pi's. */
-function wrapProvider(original: Provider, switcher: Switcher): OwnedProvider {
+function wrapProvider(original: Provider, owner: Owner): OwnedProvider {
   const transport = <T extends { fetch?: typeof globalThis.fetch } | undefined>(options: T): T => {
     const custom = options?.fetch;
     const base = custom === undefined ? send : (request: Request) => custom(request);
-    return { ...options, fetch: createSwitchingFetch(switcher, PROVIDER_ID, base) } as T;
+    return { ...options, fetch: createSwitchingFetch(owner.switcher, PROVIDER_ID, base) } as T;
   };
   const { apiKey } = original.auth;
   return {
@@ -63,29 +78,15 @@ function wrapProvider(original: Provider, switcher: Switcher): OwnedProvider {
     auth: apiKey === undefined ? original.auth : { ...original.auth, apiKey: withNamedLogin(apiKey) },
     stream: (model, context, options) => original.stream(model, context, transport(options)),
     streamSimple: (model, context, options) => original.streamSimple(model, context, transport(options)),
-    [OWNER]: switcher,
+    [OWNER]: owner,
   };
 }
 
-interface Session {
-  readonly switcher: Switcher;
-  readonly dispose: () => Promise<void>;
-}
-
-function startSession(ctx: ExtensionContext): Session | undefined {
-  const registry = ctx.modelRegistry;
-  const registered: OwnedProvider | undefined = registry.getRegisteredNativeProvider(PROVIDER_ID);
-  const shared = registered?.[OWNER];
-  // A child session in the same process: the parent owns the provider and its switcher.
-  if (shared !== undefined) return { switcher: shared, dispose: async () => undefined };
-  if (registered !== undefined || registry.getRegisteredProviderConfig(PROVIDER_ID) !== undefined) {
-    ctx.ui.notify(CONFLICT, "warning");
-    return undefined;
-  }
-  const original = registry.getProvider(PROVIDER_ID);
-  if (original === undefined) return undefined;
-
+function createOwner(registry: ExtensionContext["modelRegistry"], original: Provider): Owner {
   const accounts = createPiAccounts(registry);
+  const attachments = new Set<{ readonly ui: UI }>();
+  let teardown: Promise<void> | undefined;
+
   const switcher = createSwitcher({
     now: () => Date.now(),
     fetch: send,
@@ -109,31 +110,128 @@ function startSession(ctx: ExtensionContext): Session | undefined {
     activate: async () => undefined,
     loadCurrent,
     saveCurrent,
-    notify: (event) => ctx.ui.notify(`Now using ${event.label} (${event.reason})`, "info"),
+    notify: (event) => {
+      const message = `Now using ${event.label} (${event.reason})`;
+      const seen = new Set<UI>();
+      for (const { ui } of attachments) {
+        if (seen.has(ui)) continue;
+        seen.add(ui);
+        try {
+          ui.notify(message, "info");
+        } catch {
+          // One session's UI failure must not prevent notifying other active sessions.
+        }
+      }
+    },
   });
 
-  const wrapped = wrapProvider(original, switcher);
-  registry.registerProvider(wrapped);
-  void switcher.start().catch(() => undefined);
-
-  return {
-    switcher,
-    async dispose() {
-      await switcher.stop();
-      accounts.dispose();
-      if (registry.getRegisteredNativeProvider(PROVIDER_ID) === wrapped) registry.unregisterProvider(PROVIDER_ID);
-    },
+  const close = (): Promise<void> => {
+    teardown ??= (async () => {
+      try {
+        await switcher.stop();
+      } catch {
+        // Continue cleanup even if stopping the switcher fails.
+      }
+      try {
+        accounts.dispose();
+      } catch {
+        // Continue cleanup even if slot disposal fails.
+      }
+      try {
+        if (registry.getRegisteredNativeProvider(PROVIDER_ID) === wrapped) {
+          registry.unregisterProvider(PROVIDER_ID);
+        }
+      } catch {
+        // Ignore provider unregistration errors during shutdown.
+      }
+    })();
+    return teardown;
   };
+
+  const owner: Owner = {
+    switcher,
+    attach(ui) {
+      if (teardown !== undefined) return undefined;
+      const entry = { ui };
+      attachments.add(entry);
+      let disposed = false;
+      return {
+        switcher,
+        async dispose() {
+          if (disposed) return;
+          disposed = true;
+          attachments.delete(entry);
+          if (attachments.size === 0) await close();
+        },
+      };
+    },
+    closing: () => teardown,
+  };
+
+  const wrapped = wrapProvider(original, owner);
+  registry.registerProvider(wrapped);
+  return owner;
+}
+
+function attachOrCreate(ctx: ExtensionContext, skipOwner?: Owner): Session | undefined {
+  const registry = ctx.modelRegistry;
+  const registered: OwnedProvider | undefined = registry.getRegisteredNativeProvider(PROVIDER_ID);
+  const shared = registered?.[OWNER];
+  if (shared !== undefined && shared !== skipOwner) {
+    const attached = shared.attach(ctx.ui);
+    if (attached !== undefined) return attached;
+    return undefined;
+  }
+  if (registered !== undefined || registry.getRegisteredProviderConfig(PROVIDER_ID) !== undefined) {
+    ctx.ui.notify(CONFLICT, "warning");
+    return undefined;
+  }
+  const original = registry.getProvider(PROVIDER_ID);
+  if (original === undefined) return undefined;
+
+  const owner = createOwner(registry, original);
+  const session = owner.attach(ctx.ui);
+  void owner.switcher.start().catch(() => undefined);
+  return session;
+}
+
+function startSession(ctx: ExtensionContext): Session | undefined | Promise<Session | undefined> {
+  const registered: OwnedProvider | undefined = ctx.modelRegistry.getRegisteredNativeProvider(PROVIDER_ID);
+  const shared = registered?.[OWNER];
+  if (shared !== undefined) {
+    const attached = shared.attach(ctx.ui);
+    if (attached !== undefined) return attached;
+    const pending = shared.closing();
+    if (pending !== undefined) return pending.then(() => attachOrCreate(ctx, shared));
+  }
+  return attachOrCreate(ctx);
 }
 
 export default function goSwitch(pi: ExtensionAPI): void {
   let session: Session | undefined;
+  let generation = 0;
 
-  pi.on("session_start", (_event, ctx) => {
-    session = startSession(ctx);
+  pi.on("session_start", async (_event, ctx) => {
+    const token = ++generation;
+    const previous = session;
+    const next = startSession(ctx);
+    if (next instanceof Promise) {
+      session = undefined;
+      await previous?.dispose();
+      const started = await next;
+      if (generation !== token) {
+        await started?.dispose();
+        return;
+      }
+      session = started;
+      return;
+    }
+    session = next;
+    await previous?.dispose();
   });
 
   pi.on("session_shutdown", async () => {
+    ++generation;
     const ending = session;
     session = undefined;
     await ending?.dispose();

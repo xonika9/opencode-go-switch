@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
@@ -32,6 +32,8 @@ const PROTOCOLS = [
 type Handler = (event: unknown, ctx: unknown) => unknown;
 
 const originalFetch = globalThis.fetch;
+const originalSetInterval = globalThis.setInterval;
+const originalClearInterval = globalThis.clearInterval;
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let agentDir = "";
 const running: Array<() => Promise<void>> = [];
@@ -44,10 +46,27 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const stop of running.splice(0)) await stop();
   globalThis.fetch = originalFetch;
+  globalThis.setInterval = originalSetInterval;
+  globalThis.clearInterval = originalClearInterval;
   if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
   await rm(agentDir, { recursive: true, force: true });
 });
+
+function trackIntervals() {
+  const created: unknown[] = [];
+  const cleared: unknown[] = [];
+  globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
+    const handle = originalSetInterval(...args);
+    created.push(handle);
+    return handle;
+  }) as typeof setInterval;
+  globalThis.clearInterval = ((handle?: Parameters<typeof clearInterval>[0]) => {
+    cleared.push(handle);
+    return originalClearInterval(handle);
+  }) as typeof clearInterval;
+  return { created, cleared };
+}
 
 interface Sent {
   readonly path: string;
@@ -124,8 +143,8 @@ function loadExtension(registry: ModelRegistry) {
   return {
     notifications,
     stop,
-    start: async () => {
-      await handlers.get("session_start")?.({}, ctx);
+    start: async (ui = ctx.ui) => {
+      await handlers.get("session_start")?.({}, { modelRegistry: registry, ui });
     },
     command: async (args = "") => {
       await command?.(args, ctx);
@@ -238,6 +257,32 @@ describe("requests", () => {
     expect(sent).toHaveLength(1);
     expect(JSON.parse(await readFile(join(agentDir, "opencode-go-switch.json"), "utf8"))).toEqual({ current: GO });
   });
+
+  test("persisting the current account creates a nested agent dir with 0600 file mode", async () => {
+    const nested = join(agentDir, "nested", "fresh-pi-agent");
+    process.env.PI_CODING_AGENT_DIR = nested;
+    fakeGo(new Set());
+    const { command } = await startedWith(BOTH);
+
+    await command("two");
+
+    const file = join(nested, "opencode-go-switch.json");
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ current: SECOND });
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    expect((await stat(nested)).mode & 0o077).toBe(0);
+  });
+
+  test("persisting the current account leaves no .tmp file behind when rename fails", async () => {
+    await mkdir(join(agentDir, "opencode-go-switch.json"));
+    const sent = fakeGo(new Set());
+    const { registry, command } = await startedWith(BOTH);
+
+    expect(await command("two")).toContain("current: two");
+    await ask(registry);
+
+    expect(sent.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${KEY_TWO}`]);
+    expect(await readdir(agentDir)).toEqual(["opencode-go-switch.json"]);
+  });
 });
 
 describe("accounts", () => {
@@ -324,6 +369,101 @@ describe("provider registration", () => {
 
     expect(sent.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${KEY_TWO}`]);
     expect(await parent.command()).toContain("current: two");
+  });
+
+  test("firing session_start twice then session_shutdown restores the provider, unregisters slots, stops polling, and routes notifications to the new UI", async () => {
+    const intervals = trackIntervals();
+    const limited = new Set<string>();
+    fakeGo(limited);
+    const { registry } = await createRuntime(BOTH);
+    const before = registry.getProvider(GO);
+    const extension = loadExtension(registry);
+    const secondNotifications: string[] = [];
+
+    await extension.start();
+    await extension.command();
+    await ask(registry);
+    expect(intervals.created).toHaveLength(1);
+    expect(extension.notifications.at(-1)).toBe("Now using one (startup: earliest monthly reset)");
+
+    await extension.start({ notify: (message: string) => secondNotifications.push(message) });
+    expect(intervals.created).toHaveLength(1);
+    expect(intervals.cleared).toEqual([]);
+
+    const firstCountBeforeSwitch = extension.notifications.length;
+    limited.add(KEY_ONE);
+    await ask(registry);
+    expect(secondNotifications).toEqual(["Now using two (one monthly limit)"]);
+    expect(extension.notifications).toHaveLength(firstCountBeforeSwitch);
+
+    await extension.stop();
+    expect(registry.getProvider(GO)).toBe(before);
+    expect(registry.getProvider(SECOND)).toBeUndefined();
+    expect(registry.getProvider("opencode-go-3")).toBeUndefined();
+    expect(intervals.cleared).toEqual([intervals.created[0]]);
+  });
+
+  test("parent shutting down before child keeps child switching until child also shuts down", async () => {
+    const intervals = trackIntervals();
+    const limited = new Set<string>();
+    const sent = fakeGo(limited);
+    const { registry } = await createRuntime(BOTH);
+    const before = registry.getProvider(GO);
+    const parent = loadExtension(registry);
+    const child = loadExtension(registry);
+
+    await parent.start();
+    await child.start();
+    await parent.command();
+    expect(intervals.created).toHaveLength(1);
+
+    await parent.stop();
+    expect(registry.getProvider(GO)).not.toBe(before);
+    expect(registry.getProvider(SECOND)).toBeDefined();
+    expect(intervals.cleared).toEqual([]);
+
+    const parentCountAfterStop = parent.notifications.length;
+    limited.add(KEY_ONE);
+    await ask(registry);
+
+    expect(sent.map((request) => request.headers.get("authorization"))).toEqual([
+      `Bearer ${KEY_ONE}`,
+      `Bearer ${KEY_TWO}`,
+    ]);
+    expect(child.notifications.at(-1)).toBe("Now using two (one monthly limit)");
+    expect(parent.notifications).toHaveLength(parentCountAfterStop);
+
+    await child.stop();
+    expect(registry.getProvider(GO)).toBe(before);
+    expect(registry.getProvider(SECOND)).toBeUndefined();
+    expect(registry.getProvider("opencode-go-3")).toBeUndefined();
+    expect(intervals.cleared).toEqual([intervals.created[0]]);
+  });
+
+  test("one unregisterProvider failure still unregisters remaining slots and the provider", async () => {
+    fakeGo(new Set());
+    const { registry } = await createRuntime(BOTH);
+    const before = registry.getProvider(GO);
+    const extension = loadExtension(registry);
+
+    await extension.start();
+    await extension.command();
+    expect(registry.getProvider(SECOND)).toBeDefined();
+    expect(registry.getProvider("opencode-go-3")).toBeDefined();
+
+    const attempted: string[] = [];
+    const originalUnregister = registry.unregisterProvider.bind(registry);
+    registry.unregisterProvider = (id: string) => {
+      attempted.push(id);
+      if (id === SECOND) throw new Error("unregister failed");
+      originalUnregister(id);
+    };
+
+    await extension.stop();
+
+    expect(attempted).toEqual([SECOND, "opencode-go-3", GO]);
+    expect(registry.getProvider("opencode-go-3")).toBeUndefined();
+    expect(registry.getProvider(GO)).toBe(before);
   });
 
   test("steps aside when another extension already replaces the provider", async () => {
