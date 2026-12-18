@@ -75,8 +75,8 @@ export interface HarnessOptions {
   readonly usage?: Readonly<Record<string, UsageResult>>;
   readonly stored?: string;
   readonly options?: Partial<SwitcherOptions>;
-  readonly activateFails?: boolean;
-  readonly usageThrows?: boolean;
+  readonly activateFails?: boolean | string;
+  readonly usageThrows?: boolean | string;
   /** Accounts whose usage read never settles while the switcher runs. */
   readonly usageStalls?: readonly string[];
   /** Per-account delay before a usage read answers, in milliseconds. */
@@ -85,7 +85,8 @@ export interface HarnessOptions {
   /** Artificial delay before `loadAccounts` resolves, in milliseconds. */
   readonly loadAccountsDelayMs?: number;
   readonly unresolvable?: readonly string[];
-  readonly resolveThrows?: boolean;
+  readonly resolveThrows?: boolean | string;
+  readonly saveCurrentThrows?: boolean | string;
   readonly loadAccountsFails?: boolean;
   readonly loadAccounts?: (fallback: () => readonly AccountInfo[]) => Promise<readonly AccountInfo[]>;
   readonly resolveKey?: (
@@ -93,8 +94,8 @@ export interface HarnessOptions {
     fallback: () => UsageCredential | undefined,
   ) => Promise<UsageCredential | undefined>;
   readonly readUsage?: (accountID: string, fallback: () => UsageResult) => Promise<UsageResult>;
-  readonly notifyThrows?: boolean;
-  readonly fetchThrows?: boolean;
+  readonly notifyThrows?: boolean | string;
+  readonly fetchThrows?: boolean | string;
   readonly respond?: (request: Request) => Response | Promise<Response>;
 }
 
@@ -146,6 +147,9 @@ export function createHarness(input: HarnessOptions): Harness {
   let stored: string | undefined = input.stored;
   let now = T0;
 
+  const failure = (flag: boolean | string | undefined, fallback: string): string | null =>
+    flag === undefined || flag === false ? null : typeof flag === "string" ? flag : fallback;
+
   const byKey = (key: string): FakeAccount | undefined =>
     accounts.find((account) => account.key === key);
 
@@ -177,8 +181,9 @@ export function createHarness(input: HarnessOptions): Harness {
       return defaultAccounts();
     },
     resolveKey: async (accountID) => {
-      if (input.resolveThrows === true || resolveThrowsFor.has(accountID)) {
-        throw new Error("credential store exploded");
+      const error = failure(input.resolveThrows, "credential store exploded");
+      if (error !== null || resolveThrowsFor.has(accountID)) {
+        throw new Error(error ?? "credential store exploded");
       }
       const fallback = (): UsageCredential | undefined => {
         if (unresolvable.has(accountID)) return undefined;
@@ -188,7 +193,8 @@ export function createHarness(input: HarnessOptions): Harness {
       return fallback();
     },
     readUsage: async (credential, signal) => {
-      if (input.usageThrows === true) throw new Error("usage endpoint exploded");
+      const error = failure(input.usageThrows, "usage endpoint exploded");
+      if (error !== null) throw new Error(error);
       const account = byKey(credential.key);
       if (account === undefined) return { type: "unavailable" };
       reads.push(account.id);
@@ -211,20 +217,25 @@ export function createHarness(input: HarnessOptions): Harness {
       return usageResults.get(account.id) ?? { type: "unavailable" };
     },
     activate: async (accountID) => {
-      if (input.activateFails === true) throw new Error("activation refused");
+      const error = failure(input.activateFails, "activation refused");
+      if (error !== null) throw new Error(error);
       activated.push(accountID);
     },
     loadCurrent: async () => stored,
     saveCurrent: async (accountID) => {
+      const error = failure(input.saveCurrentThrows, "storage write exploded");
+      if (error !== null) throw new Error(error);
       stored = accountID;
       saved.push(accountID);
     },
     notify: async (event) => {
       notifications.push({ label: event.label, reason: event.reason });
-      if (input.notifyThrows === true) throw new Error("notification exploded");
+      const error = failure(input.notifyThrows, "notification exploded");
+      if (error !== null) throw new Error(error);
     },
     fetch: async (request) => {
-      if (input.fetchThrows === true) throw new Error("fetch exploded");
+      const error = failure(input.fetchThrows, "fetch exploded");
+      if (error !== null) throw new Error(error);
       const copy = request.clone();
       sent.push({
         url: request.url,

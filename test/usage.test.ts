@@ -637,6 +637,54 @@ describe("fetchUsage", () => {
     expect(result.type).toBe("unavailable");
     expect(JSON.stringify(result)).not.toContain(KEY);
   });
+
+  test("sentinel key never leaks from fetch, stream, response-body, or URL failure paths", async () => {
+    const sentinel = "sentinel-secret-key-usage-999";
+
+    const thrownFetch = await fetchUsage(
+      { key: sentinel },
+      options(async () => {
+        throw new Error(`fetch blew up with Authorization: Bearer ${sentinel}`);
+      }),
+    );
+    expect(thrownFetch).toEqual({ type: "unavailable" });
+    expect(JSON.stringify(thrownFetch)).not.toContain(sentinel);
+
+    const streamFailure = await fetchUsage(
+      { key: sentinel },
+      options(async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          pull() {
+            throw new Error(`stream exploded for ${sentinel}`);
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }),
+    );
+    expect(streamFailure).toEqual({ type: "unavailable" });
+    expect(JSON.stringify(streamFailure)).not.toContain(sentinel);
+
+    const invalidKeyResponse = await fetchUsage(
+      { key: sentinel },
+      options(async () => new Response(`rejected key ${sentinel}`, { status: 401 })),
+    );
+    expect(invalidKeyResponse).toEqual({ type: "invalid-key" });
+    expect(JSON.stringify(invalidKeyResponse)).not.toContain(sentinel);
+
+    const malformedBody = await fetchUsage(
+      { key: sentinel },
+      options(async () => new Response(`{bad json ${sentinel}`, { status: 200 })),
+    );
+    expect(malformedBody).toEqual({ type: "unavailable" });
+    expect(JSON.stringify(malformedBody)).not.toContain(sentinel);
+
+    const insecureUrl = await fetchUsage(
+      { key: sentinel, metadata: { server: `http://example.test/${sentinel}` } },
+      options(async () => okBody()),
+    );
+    expect(insecureUrl).toEqual({ type: "unavailable" });
+    expect(JSON.stringify(insecureUrl)).not.toContain(sentinel);
+  });
 });
 
 describe("retryAfterMs", () => {

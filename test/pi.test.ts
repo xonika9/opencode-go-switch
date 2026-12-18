@@ -1066,3 +1066,81 @@ describe("command UX and shared contract", () => {
     });
   });
 });
+
+describe("key redaction", () => {
+  const SENTINEL_ONE = "sentinel-secret-key-pi-one-999";
+  const SENTINEL_TWO = "sentinel-secret-key-pi-two-888";
+  const SENTINEL_BOTH = {
+    [GO]: credential(SENTINEL_ONE, "one"),
+    [SECOND]: credential(SENTINEL_TWO, "two"),
+  };
+
+  function expectNoSentinels(...values: readonly unknown[]): void {
+    for (const value of values) {
+      const text = typeof value === "string" ? value : JSON.stringify(value);
+      expect(text).not.toContain(SENTINEL_ONE);
+      expect(text).not.toContain(SENTINEL_TWO);
+    }
+  }
+
+  test("sentinel keys injected into getProviderAuth and fetch errors never leak into status, refusals, notifications, or state file", async () => {
+    const { registry } = await createRuntime(SENTINEL_BOTH);
+    const originalGetProviderAuth = registry.getProviderAuth.bind(registry);
+    let failAuth = true;
+    registry.getProviderAuth = (async (providerId: string) => {
+      if (failAuth) throw new Error(`getProviderAuth failed for ${SENTINEL_ONE} / ${SENTINEL_TWO}`);
+      return await originalGetProviderAuth(providerId);
+    }) as typeof registry.getProviderAuth;
+
+    globalThis.fetch = (async () => {
+      throw new Error(`fetch exploded for ${SENTINEL_ONE} and ${SENTINEL_TWO}`);
+    }) as unknown as typeof fetch;
+
+    const extension = loadExtension(registry);
+    await extension.start();
+
+    const statusWhileAuthFails = await extension.tool();
+    const unknownRefusal = await extension.tool({ select: "missing" });
+    expect(unknownRefusal).toContain('Refused: no connected account is labelled "missing"');
+    expectNoSentinels(statusWhileAuthFails, unknownRefusal, extension.notifications);
+
+    failAuth = false;
+    const selectTwo = await extension.command("two");
+    expect(selectTwo).toContain("current: two - explicitly selected");
+    const persisted = await readFile(join(agentDir, "opencode-go-switch.json"), "utf8");
+    expect(JSON.parse(persisted)).toEqual({ current: SECOND });
+    expectNoSentinels(selectTwo, persisted, extension.notifications);
+  });
+
+  test("refusals, notifications, and opencode-go-switch.json never contain sentinel keys after a limit switch", async () => {
+    const limited = new Set<string>([SENTINEL_ONE]);
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      const key = (request.headers.get("authorization") ?? "").replace("Bearer ", "");
+      if (url.pathname.endsWith("/usage")) {
+        const open = { status: "ok", percent: 10, resetsAt: "2099-01-01T00:00:00.000Z" };
+        const resetsAt = key === SENTINEL_ONE ? "2098-01-01T00:00:00.000Z" : "2099-01-01T00:00:00.000Z";
+        const monthly = limited.has(key)
+          ? { status: "rate-limited", percent: 100, resetsAt }
+          : { status: "ok", percent: 10, resetsAt };
+        return Response.json({ usage: { rolling: open, weekly: open, monthly } });
+      }
+      return limited.has(key)
+        ? new Response(LIMIT, { status: 429, headers: { "content-type": "application/json" } })
+        : new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+
+    const { registry, command, tool, notifications } = await startedWith(SENTINEL_BOTH);
+    await ask(registry);
+
+    const exhaustedRefusal = await tool({ select: "one" });
+    expect(exhaustedRefusal).toContain('Refused: "one" is exhausted');
+    const cmdOutput = await command("nope");
+    expect(cmdOutput).toContain('Refused: no connected account is labelled "nope"');
+
+    const persisted = await readFile(join(agentDir, "opencode-go-switch.json"), "utf8");
+    expect(JSON.parse(persisted)).toEqual({ current: SECOND });
+    expectNoSentinels(exhaustedRefusal, cmdOutput, notifications, persisted);
+  });
+});

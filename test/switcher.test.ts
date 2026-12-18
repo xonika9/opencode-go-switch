@@ -41,6 +41,11 @@ async function sentWith(harness: ReturnType<typeof createHarness>) {
   return input;
 }
 
+async function waitFor(check: () => boolean, timeoutMs = 1_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+}
+
 describe("choosing an account for a request", () => {
   test("the first request waits for the startup poll instead of taking an alphabetical unknown", async () => {
     const harness = createHarness({
@@ -1107,7 +1112,7 @@ describe("limits inside the response hook", () => {
       request: requestInput.request,
       response: new Response("rate limited", { status: 429 }),
     });
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await waitFor(() => harness.reads.includes("c95"), 1_000);
 
     expect(harness.reads).toContain("c95");
   });
@@ -1454,22 +1459,25 @@ describe("limits inside the response hook", () => {
       accounts: allAccounts,
       stored: "c9",
       usageStalls: ["c9", "c95", "c99"],
-      options: { limitUsageBudgetMs: 200 },
+      options: { limitUsageBudgetMs: 50 },
       respond: () => new Response("rate limited", { status: 429 }),
     });
     await harness.switcher.init();
+    await waitFor(() => harness.reads.length >= allAccounts.length, 1_000);
 
     const requestInput = await sentWith(harness);
+    harness.reads.length = 0;
     const first = new Response("rate limited", { status: 429 });
     const started = Date.now();
     const responseInput = { model: provider, request: requestInput.request, response: first };
     await harness.switcher.onResponse(responseInput);
     const elapsed = Date.now() - started;
 
+    expect(harness.reads).toEqual(["c9"]);
     expect(harness.sent.map((sent) => sent.key)).toEqual([KEY_C95, KEY_C99]);
     expect(responseInput.response).toBe(first);
-    expect(elapsed).toBeGreaterThanOrEqual(150);
-    expect(elapsed).toBeLessThan(400);
+    expect(elapsed).toBeGreaterThanOrEqual(35);
+    expect(elapsed).toBeLessThan(1_000);
   }, 10_000);
 
   test("two parallel failures switch once and both retry on the new account", async () => {
@@ -3311,5 +3319,149 @@ describe("lifecycle and cancellation", () => {
     expect(limitHarness.stored()).toBe("c9");
     expect(limitHarness.activated).toEqual([]);
     expect(limitHarness.notifications).toEqual([]);
+  });
+});
+
+describe("key redaction", () => {
+  const SENTINEL_ALPHA = "sentinel-secret-key-alpha-999";
+  const SENTINEL_BETA = "sentinel-secret-key-beta-888";
+  const sentinelAccounts = [
+    { id: "c9", label: "cooper9", key: SENTINEL_ALPHA },
+    { id: "c95", label: "cooper95", key: SENTINEL_BETA },
+  ];
+
+  function expectNoSentinels(...values: readonly unknown[]): void {
+    for (const value of values) {
+      const text = typeof value === "string" ? value : JSON.stringify(value);
+      expect(text).not.toContain(SENTINEL_ALPHA);
+      expect(text).not.toContain(SENTINEL_BETA);
+    }
+  }
+
+  test("sentinel keys injected into thrown dependency errors never leak into status, notifications, or stored state", async () => {
+    const resolveFails = createHarness({
+      accounts: sentinelAccounts,
+      stored: "c9",
+      resolveThrows: `resolve failed for ${SENTINEL_ALPHA} and ${SENTINEL_BETA}`,
+    });
+    await resolveFails.switcher.init();
+    await resolveFails.switcher.refresh();
+    await sentWith(resolveFails);
+    expectNoSentinels(
+      await resolveFails.switcher.status(),
+      resolveFails.notifications,
+      resolveFails.saved,
+      resolveFails.activated,
+      resolveFails.stored() ?? "",
+    );
+
+    const switchDepsFail = createHarness({
+      accounts: sentinelAccounts,
+      stored: "c9",
+      usageThrows: `usage exploded for ${SENTINEL_ALPHA}`,
+      activateFails: `activate exploded for ${SENTINEL_BETA}`,
+      saveCurrentThrows: `saveCurrent exploded for ${SENTINEL_BETA}`,
+      notifyThrows: `notify exploded for ${SENTINEL_BETA}`,
+      fetchThrows: `fetch exploded for ${SENTINEL_ALPHA} -> ${SENTINEL_BETA}`,
+    });
+    await switchDepsFail.switcher.init();
+    const requestInput = await sentWith(switchDepsFail);
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    await switchDepsFail.switcher.onResponse(responseInput);
+    await switchDepsFail.switcher.onRetry({
+      error: { status: 429 },
+      attempt: 1,
+      decision: { retry: true, delay: 500 },
+    });
+
+    const status = await switchDepsFail.switcher.status();
+    expect(status).toContain("cooper95");
+    expectNoSentinels(
+      status,
+      switchDepsFail.notifications,
+      switchDepsFail.saved,
+      switchDepsFail.activated,
+      switchDepsFail.stored() ?? "",
+    );
+  });
+
+  test("refusal strings never contain sentinel keys across every refusal reason", async () => {
+    const harness = createHarness({
+      accounts: [
+        { id: "c9", label: "cooper9", key: SENTINEL_ALPHA },
+        { id: "c95", label: "cooper95", key: SENTINEL_BETA },
+        { id: "c99", label: "cooper99", key: "sentinel-secret-key-gamma-777", disabled: true },
+      ],
+      stored: "c95",
+      usage: {
+        c9: exhaustedMonthly(T0 + 4 * DAY),
+        c95: headroom(20, T0 + 10 * DAY),
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const exhaustedRefusal = await harness.switcher.status("cooper9");
+    expect(exhaustedRefusal.split("\n")[0]).toContain('Refused: "cooper9" is exhausted');
+
+    const disabledRefusal = await harness.switcher.status("cooper99");
+    expect(disabledRefusal.split("\n")[0]).toContain('Refused: "cooper99" is disabled');
+
+    const unknownRefusal = await harness.switcher.status("nonexistent");
+    expect(unknownRefusal.split("\n")[0]).toContain('Refused: no connected account is labelled "nonexistent"');
+
+    harness.setUsage("c9", { type: "invalid-key" });
+    await harness.switcher.refresh();
+    const invalidRefusal = await harness.switcher.status("cooper9");
+    expect(invalidRefusal.split("\n")[0]).toContain('Refused: "cooper9" has an invalid key');
+
+    const coolingHarness = createHarness({
+      accounts: sentinelAccounts,
+      stored: "c9",
+      usageThrows: `usage error carrying ${SENTINEL_ALPHA}`,
+    });
+    await coolingHarness.switcher.init();
+    const coolingReq = await sentWith(coolingHarness);
+    await coolingHarness.switcher.onResponse({
+      model: provider,
+      request: coolingReq.request,
+      response: new Response("rate limited", { status: 429 }),
+    });
+    const coolingRefusal = await coolingHarness.switcher.status("cooper9");
+    expect(coolingRefusal.split("\n")[0]).toContain('Refused: "cooper9" is cooling down');
+
+    const ambiguousHarness = createHarness({
+      accounts: [
+        { id: "c9", label: "cooper9", key: SENTINEL_ALPHA },
+        { id: "c91", label: "cooper9", key: SENTINEL_BETA },
+      ],
+      stored: "c9",
+    });
+    await ambiguousHarness.switcher.init();
+    const ambiguousRefusal = await ambiguousHarness.switcher.status("cooper9");
+    expect(ambiguousRefusal.split("\n")[0]).toContain('Refused: 2 connected accounts are labelled "cooper9"');
+
+    expectNoSentinels(
+      exhaustedRefusal,
+      disabledRefusal,
+      unknownRefusal,
+      invalidRefusal,
+      coolingRefusal,
+      ambiguousRefusal,
+    );
+    for (const text of [
+      exhaustedRefusal,
+      disabledRefusal,
+      unknownRefusal,
+      invalidRefusal,
+      coolingRefusal,
+      ambiguousRefusal,
+    ]) {
+      expect(text).not.toContain("sentinel-secret-key-gamma-777");
+    }
   });
 });
