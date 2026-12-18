@@ -106,8 +106,15 @@ export function createPiAccounts(registry: Registry) {
     },
 
     dispose(): void {
-      for (const id of slots) registry.unregisterProvider(id);
+      const registered = [...slots];
       slots.clear();
+      for (const id of registered) {
+        try {
+          registry.unregisterProvider(id);
+        } catch {
+          // One slot failing to unregister must not leave remaining slots registered.
+        }
+      }
     },
   };
 }
