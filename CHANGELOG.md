@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Fixed
+
+- Limit handling now measures cooldowns and window resets from when the limit usage check settles rather than before it started, so a short `Retry-After` no longer expires during a slow usage read.
+- A `429` or `402` with `Retry-After: 0` or a past HTTP date now falls back to `fallbackCooldownMs` instead of leaving the limited account immediately selectable again.
+- Concurrent `429`/`402` responses on the same account now share one in-flight limit usage read, and the post-limit background refresh skips re-polling the account that was just checked.
+
 ## 26.11.2201 - 2026-11-22
 
 ### Added

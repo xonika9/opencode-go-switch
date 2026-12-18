@@ -115,8 +115,10 @@ export function createSwitcher(deps: SwitcherDeps) {
   let startupPoll: Promise<void> | null = null;
   let timer: IntervalHandle | null = null;
   let polling: Promise<void> | null = null;
+  let pollingPartial = false;
   let deciding: Promise<unknown> = Promise.resolve();
   let starting: Promise<void> | null = null;
+  const limitUsageReads = new Map<string, Promise<UsageResult>>();
   const requests = new WeakMap<Request, RequestState>();
 
   const find = (id: string | null): Account | undefined =>
@@ -144,14 +146,17 @@ export function createSwitcher(deps: SwitcherDeps) {
     account.invalidKey = false;
   }
 
-  async function pollOnce(): Promise<void> {
+  async function pollOnce(excludeIDs?: ReadonlySet<string>): Promise<void> {
     try {
       await syncAccounts();
     } catch {
       return;
     }
     const now = deps.now();
-    const snapshot = [...accounts];
+    const snapshot =
+      excludeIDs === undefined || excludeIDs.size === 0
+        ? [...accounts]
+        : accounts.filter((account) => !excludeIDs.has(account.id));
     await Promise.all(
       snapshot.map(async (account) => {
         let credential: UsageCredential | undefined;
@@ -181,11 +186,34 @@ export function createSwitcher(deps: SwitcherDeps) {
     );
   }
 
-  function refresh(): Promise<void> {
-    polling ??= pollOnce().finally(() => {
-      polling = null;
+  function refresh(excludeIDs?: ReadonlySet<string>): Promise<void> {
+    const partial = excludeIDs !== undefined && excludeIDs.size > 0;
+    if (polling !== null) {
+      if (partial || !pollingPartial) return polling;
+      // A full refresh arrived while a limit-triggered partial poll was running; follow it with a
+      // full poll so excluded accounts are not missed.
+      const previous = polling;
+      pollingPartial = false;
+      const next = previous
+        .then(
+          () => pollOnce(),
+          () => pollOnce(),
+        )
+        .finally(() => {
+          if (polling === next) polling = null;
+        });
+      polling = next;
+      return next;
+    }
+    pollingPartial = partial;
+    const run = pollOnce(excludeIDs).finally(() => {
+      if (polling === run) {
+        polling = null;
+        pollingPartial = false;
+      }
     });
-    return polling;
+    polling = run;
+    return run;
   }
 
   async function boot(): Promise<void> {
@@ -273,15 +301,31 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   /** Reads usage without letting a slow endpoint hold the request for longer than the budget. */
-  function readUsageBounded(credential: UsageCredential, onTimeout: () => void): Promise<UsageResult> {
-    return withDeadline(
-      deps.readUsage(credential).catch((): UsageResult => ({ type: "unavailable" })),
-      deps.options.limitUsageBudgetMs,
-      () => {
-        onTimeout();
-        return { type: "unavailable" };
-      },
-    );
+  function readUsageBounded(
+    accountID: string,
+    credential: UsageCredential,
+    onTimeout: () => void,
+  ): Promise<UsageResult> {
+    let pending = limitUsageReads.get(accountID);
+    if (pending === undefined) {
+      let raw: Promise<UsageResult>;
+      try {
+        raw = deps.readUsage(credential);
+      } catch {
+        raw = Promise.resolve({ type: "unavailable" });
+      }
+      pending = raw
+        .catch((): UsageResult => ({ type: "unavailable" }))
+        .finally(() => {
+          if (limitUsageReads.get(accountID) === pending) limitUsageReads.delete(accountID);
+        });
+      limitUsageReads.set(accountID, pending);
+    }
+    return withDeadline(pending, deps.options.limitUsageBudgetMs, () => {
+      if (limitUsageReads.get(accountID) === pending) limitUsageReads.delete(accountID);
+      onTimeout();
+      return { type: "unavailable" };
+    });
   }
 
   /** Per-request memory of a usage endpoint that already ran out its budget once. */
@@ -298,18 +342,18 @@ export function createSwitcher(deps: SwitcherDeps) {
     if (account === undefined) return true;
     const credential = await keyFor(account.id);
     if (credential === undefined) return true;
-    const now = deps.now();
     // Once the endpoint has timed out in this request, the next account would only wait out the same
     // budget before reaching the same cooldown, so it goes there directly.
     const result: UsageResult = reads.slow
       ? { type: "unavailable" }
-      : await readUsageBounded(credential, () => {
+      : await readUsageBounded(account.id, credential, () => {
           reads.slow = true;
         });
+    const settledAt = deps.now();
     if (result.type === "usage") {
-      recordUsage(account, result.usage, now);
-      if (exhaustedWindow(result.usage, now) !== null) {
-        void refresh();
+      recordUsage(account, result.usage, settledAt);
+      if (exhaustedWindow(result.usage, settledAt) !== null) {
+        void refresh(new Set([account.id]));
         return true;
       }
       // Real headroom: the limit did not come from a Go window, so the response stands.
@@ -321,9 +365,10 @@ export function createSwitcher(deps: SwitcherDeps) {
       account.invalidKey = true;
       return true;
     }
-    const wait = retryAfterMs(response.headers.get("retry-after"), now);
-    account.cooldownUntil = now + (wait ?? deps.options.fallbackCooldownMs);
-    void refresh();
+    const wait = retryAfterMs(response.headers.get("retry-after"), settledAt);
+    const cooldownMs = wait !== null && wait > 0 ? wait : deps.options.fallbackCooldownMs;
+    account.cooldownUntil = settledAt + cooldownMs;
+    void refresh(new Set([account.id]));
     return true;
   }
 
