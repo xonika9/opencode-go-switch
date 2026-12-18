@@ -14,6 +14,7 @@ import {
 } from "./defaults.ts";
 import { createSwitchingFetch } from "./fetch.ts";
 import { createPiAccounts, PROVIDER_ID, withNamedLogin } from "./pi-accounts.ts";
+import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION } from "./status.ts";
 import { createSwitcher } from "./switcher.ts";
 import type { Switcher } from "./switcher.ts";
 import { DEFAULT_USAGE_URL, fetchUsage } from "./usage.ts";
@@ -24,7 +25,9 @@ const OWNER = Symbol.for("opencode-go-switch.pi.owner");
 type OwnedProvider = Provider & { readonly [OWNER]?: Switcher };
 
 const INACTIVE = "Go Switch is not active in this session.";
-const CONFLICT = `Go Switch is off: another extension already replaces the ${PROVIDER_ID} provider.`;
+const CONFLICT_EXTENSION = `Go Switch is off: another extension already replaces the ${PROVIDER_ID} provider.`;
+const CONFLICT_CONFIG = `Go Switch is off: a custom ${PROVIDER_ID} provider configuration (such as models.json or another extension) is already active.`;
+const MISSING_PROVIDER = `Go Switch is off: Pi has no ${PROVIDER_ID} provider in this session.`;
 
 const send = (request: Request): Promise<Response> => globalThis.fetch(request);
 
@@ -72,18 +75,29 @@ interface Session {
   readonly dispose: () => Promise<void>;
 }
 
-function startSession(ctx: ExtensionContext): Session | undefined {
+type StartResult =
+  | { readonly ok: true; readonly session: Session }
+  | { readonly ok: false; readonly reason: string };
+
+function startSession(ctx: ExtensionContext): StartResult {
   const registry = ctx.modelRegistry;
   const registered: OwnedProvider | undefined = registry.getRegisteredNativeProvider(PROVIDER_ID);
   const shared = registered?.[OWNER];
   // A child session in the same process: the parent owns the provider and its switcher.
-  if (shared !== undefined) return { switcher: shared, dispose: async () => undefined };
-  if (registered !== undefined || registry.getRegisteredProviderConfig(PROVIDER_ID) !== undefined) {
-    ctx.ui.notify(CONFLICT, "warning");
-    return undefined;
+  if (shared !== undefined) return { ok: true, session: { switcher: shared, dispose: async () => undefined } };
+  if (registered !== undefined) {
+    ctx.ui.notify(CONFLICT_EXTENSION, "warning");
+    return { ok: false, reason: CONFLICT_EXTENSION };
+  }
+  if (registry.getRegisteredProviderConfig(PROVIDER_ID) !== undefined) {
+    ctx.ui.notify(CONFLICT_CONFIG, "warning");
+    return { ok: false, reason: CONFLICT_CONFIG };
   }
   const original = registry.getProvider(PROVIDER_ID);
-  if (original === undefined) return undefined;
+  if (original === undefined) {
+    ctx.ui.notify(MISSING_PROVIDER, "warning");
+    return { ok: false, reason: MISSING_PROVIDER };
+  }
 
   const accounts = createPiAccounts(registry);
   const switcher = createSwitcher({
@@ -109,7 +123,7 @@ function startSession(ctx: ExtensionContext): Session | undefined {
     activate: async () => undefined,
     loadCurrent,
     saveCurrent,
-    notify: (event) => ctx.ui.notify(`Now using ${event.label} (${event.reason})`, "info"),
+    notify: (event) => ctx.ui.notify(formatSwitchNotice(event.label, event.reason), "info"),
   });
 
   const wrapped = wrapProvider(original, switcher);
@@ -117,44 +131,79 @@ function startSession(ctx: ExtensionContext): Session | undefined {
   void switcher.start().catch(() => undefined);
 
   return {
-    switcher,
-    async dispose() {
-      await switcher.stop();
-      accounts.dispose();
-      if (registry.getRegisteredNativeProvider(PROVIDER_ID) === wrapped) registry.unregisterProvider(PROVIDER_ID);
+    ok: true,
+    session: {
+      switcher,
+      async dispose() {
+        await switcher.stop();
+        accounts.dispose();
+        if (registry.getRegisteredNativeProvider(PROVIDER_ID) === wrapped) registry.unregisterProvider(PROVIDER_ID);
+      },
     },
   };
 }
 
 export default function goSwitch(pi: ExtensionAPI): void {
   let session: Session | undefined;
+  let inactiveReason = INACTIVE;
 
   pi.on("session_start", (_event, ctx) => {
-    session = startSession(ctx);
+    const started = startSession(ctx);
+    if (started.ok) {
+      session = started.session;
+      inactiveReason = INACTIVE;
+    } else {
+      session = undefined;
+      inactiveReason = started.reason;
+    }
   });
 
   pi.on("session_shutdown", async () => {
     const ending = session;
     session = undefined;
+    inactiveReason = INACTIVE;
     await ending?.dispose();
   });
 
   pi.registerCommand("go-accounts", {
     description: "Show OpenCode Go accounts and their usage; pass an account name to make it current",
+    getArgumentCompletions: (argumentPrefix) => {
+      if (session === undefined) return null;
+      const prefix = argumentPrefix.trimStart().toLowerCase();
+      const items = session.switcher
+        .listAccounts()
+        .filter((account) => account.label.toLowerCase().startsWith(prefix))
+        .map((account) => ({
+          value: account.label,
+          label: account.label,
+          description: account.state,
+        }));
+      return items.length > 0 ? items : null;
+    },
     handler: async (args, ctx) => {
-      ctx.ui.notify(session === undefined ? INACTIVE : await session.switcher.status(args), "info");
+      if (session === undefined) {
+        ctx.ui.notify(inactiveReason, "warning");
+        return;
+      }
+      const text = await session.switcher.status(args);
+      ctx.ui.notify(text, text.startsWith("Refused: ") ? "warning" : "info");
     },
   });
 
   pi.registerTool({
     name: "go_accounts",
     label: "Go accounts",
-    description:
-      "List OpenCode Go accounts with their 5h, weekly, and monthly usage, and show which account is current. Pass select with an account label to make that account current; an exhausted, cooling-down, disabled, or invalid-key account is refused.",
+    description: GO_ACCOUNTS_TOOL_DESCRIPTION,
     parameters: Type.Object({ select: Type.Optional(Type.String()) }),
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     execute: async (_toolCallID, params) => ({
       content: [
-        { type: "text", text: session === undefined ? INACTIVE : await session.switcher.status(params.select) },
+        { type: "text", text: session === undefined ? inactiveReason : await session.switcher.status(params.select) },
       ],
       details: undefined,
     }),

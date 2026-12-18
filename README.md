@@ -189,13 +189,13 @@ Once a slot holds a key, the next one (`opencode-go-3`, and so on, up to 20 acco
 
 ### What differs from OpenCode
 
-- `/go-accounts` prints the status, and `/go-accounts <account label>` makes an account current. The `go_accounts` tool does the same for the model.
+- `/go-accounts` prints the status, and `/go-accounts <account label>` makes an account current (with tab-completion for connected account labels). The `go_accounts` tool does the same for the model.
 - The extension replaces Pi's `opencode-go` provider with a copy that sends requests through the switch. Models, protocols, and settings stay Pi's, and compaction requests switch too.
 - There are no options; the defaults in [Options](#options) apply.
 - Switches are shown as Pi notifications.
 - Pi does not retry a Go limit on its own, so there is no retry to decline.
 - The current account id is kept in `opencode-go-switch.json` in Pi's agent directory, separately from OpenCode's choice.
-- If another extension already replaces the `opencode-go` provider when the session starts, Go Switch says so and stays off.
+- If another extension or a custom provider configuration already replaces `opencode-go` when the session starts, or if Pi has no `opencode-go` provider, Go Switch explains why and stays off.
 - A removed `models.json` override for `opencode-go` takes effect after `/reload`.
 - An agent that starts its own Pi process needs the extension loaded there; a child that loads only a fixed list of extensions must include this one.
 

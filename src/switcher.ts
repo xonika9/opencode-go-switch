@@ -8,7 +8,7 @@ import {
   pickNext,
   usableAsCurrent,
 } from "./select.ts";
-import { formatAmbiguousLabel, formatRefusal, formatStatus, formatUnknownLabel } from "./status.ts";
+import { describeState, formatAmbiguousLabel, formatRefusal, formatStatus, formatUnknownLabel } from "./status.ts";
 import type { LastSwitch } from "./status.ts";
 import { createAccount } from "./types.ts";
 import type { Account, AccountInfo, Usage } from "./types.ts";
@@ -25,6 +25,13 @@ export interface SwitcherOptions {
   readonly version: string;
   /** Where to connect an account, printed when none is connected. */
   readonly connectHint: string;
+}
+
+/** Key-free summary of a connected account, safe for UI completions and status listings. */
+export interface AccountSummary {
+  readonly id: string;
+  readonly label: string;
+  readonly state: string;
 }
 
 export interface SwitcherDeps {
@@ -408,6 +415,16 @@ export function createSwitcher(deps: SwitcherDeps) {
     /** Polls every account now, coalescing with a poll already in flight. */
     refresh(): Promise<void> {
       return refresh();
+    },
+
+    /** Synchronous, key-free snapshot of known accounts and their current classification. */
+    listAccounts(): readonly AccountSummary[] {
+      const now = deps.now();
+      return accounts.map((account) => ({
+        id: account.id,
+        label: account.label,
+        state: describeState(classify(account, now), now),
+      }));
     },
 
     /** Text for the `go_accounts` tool; with `label`, makes that account current first. */

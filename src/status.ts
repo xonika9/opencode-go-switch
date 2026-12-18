@@ -2,6 +2,15 @@ import { classify, isUsable, monthlyReset, WINDOWS } from "./select.ts";
 import type { Block, Classification } from "./select.ts";
 import type { Account } from "./types.ts";
 
+/** Description shared by the OpenCode and Pi `go_accounts` tools. */
+export const GO_ACCOUNTS_TOOL_DESCRIPTION =
+  "List OpenCode Go accounts with their 5h, weekly, and monthly usage, and show which account is current. Pass select with an account label to make that account current; an exhausted, cooling-down, disabled, or invalid-key account is refused.";
+
+/** Short notification text shared by OpenCode toasts and Pi notifications. */
+export function formatSwitchNotice(label: string, reason: string): string {
+  return `Now using ${label} (${reason})`;
+}
+
 /** The most recent switch, kept apart from the current reason so a status still explains it later. */
 export interface LastSwitch {
   readonly from: string | null;

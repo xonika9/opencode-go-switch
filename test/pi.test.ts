@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { Api, ApiKeyCredential, AuthPrompt, Model } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolAnnotations } from "@earendil-works/pi-coding-agent";
 import goSwitch from "../src/pi.ts";
+import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION } from "../src/status.ts";
 
 /*
  * The registry, the provider, and the protocol adapters are Pi's own; only the extension host around
@@ -102,31 +104,63 @@ async function createRuntime(credentials: Readonly<Record<string, ApiKeyCredenti
 function loadExtension(registry: ModelRegistry) {
   const handlers = new Map<string, Handler>();
   const notifications: string[] = [];
+  const notices: Array<{ readonly message: string; readonly level: string | undefined }> = [];
   let command: ((args: string, ctx: unknown) => Promise<void>) | undefined;
+  let completions:
+    | ((prefix: string) => Array<{ value: string; label: string; description?: string }> | null)
+    | undefined;
   let tool: ((id: string, params: { select?: string }) => Promise<{ content: Array<{ text: string }> }>) | undefined;
+  let toolDefinition:
+    | { readonly name: string; readonly description: string; readonly annotations?: ToolAnnotations }
+    | undefined;
   const ctx = {
     modelRegistry: registry,
-    ui: { notify: (message: string) => notifications.push(message) },
+    ui: {
+      notify: (message: string, level?: string) => {
+        notifications.push(message);
+        notices.push({ message, level });
+      },
+    },
   };
   goSwitch({
     on: (name: string, handler: Handler) => handlers.set(name, handler),
-    registerCommand: (_name: string, options: { handler: typeof command }) => {
+    registerCommand: (
+      _name: string,
+      options: {
+        handler: typeof command;
+        getArgumentCompletions?: typeof completions;
+      },
+    ) => {
       command = options.handler;
+      completions = options.getArgumentCompletions;
     },
-    registerTool: (definition: { execute: typeof tool }) => {
+    registerTool: (definition: {
+      name: string;
+      description: string;
+      annotations?: ToolAnnotations;
+      execute: typeof tool;
+    }) => {
       tool = definition.execute;
+      toolDefinition = {
+        name: definition.name,
+        description: definition.description,
+        annotations: definition.annotations,
+      };
     },
-  } as unknown as Parameters<typeof goSwitch>[0]);
+  } as unknown as ExtensionAPI);
   const stop = async (): Promise<void> => {
     await handlers.get("session_shutdown")?.({}, ctx);
   };
   running.push(stop);
   return {
     notifications,
+    notices,
+    toolDefinition,
     stop,
     start: async () => {
       await handlers.get("session_start")?.({}, ctx);
     },
+    complete: (prefix: string) => completions?.(prefix) ?? null,
     command: async (args = "") => {
       await command?.(args, ctx);
       return notifications.at(-1) ?? "";
@@ -326,19 +360,136 @@ describe("provider registration", () => {
     expect(await parent.command()).toContain("current: two");
   });
 
-  test("steps aside when another extension already replaces the provider", async () => {
+  test("steps aside when a provider config override is already active", async () => {
     const sent = fakeGo(new Set());
     const { registry } = await createRuntime(BOTH);
     registry.registerProvider(GO, { headers: { "x-other": "1" } });
     const extension = loadExtension(registry);
     await extension.start();
 
-    expect(extension.notifications).toEqual([
-      "Go Switch is off: another extension already replaces the opencode-go provider.",
-    ]);
+    const expected =
+      "Go Switch is off: a custom opencode-go provider configuration (such as models.json or another extension) is already active.";
+    expect(extension.notices).toEqual([{ message: expected, level: "warning" }]);
+    expect(await extension.command()).toBe(expected);
+    expect(extension.notices.at(-1)).toEqual({ message: expected, level: "warning" });
+    expect(await extension.tool()).toBe(expected);
+    expect(extension.complete("")).toBeNull();
+
     await extension.stop();
     await ask(registry);
     expect(sent[0]!.headers.get("x-other")).toBe("1");
     expect(await extension.tool()).toBe("Go Switch is not active in this session.");
+  });
+
+  test("steps aside when another extension registers a native provider", async () => {
+    fakeGo(new Set());
+    const { registry } = await createRuntime(BOTH);
+    const original = registry.getProvider(GO);
+    if (original === undefined) throw new Error("expected built-in opencode-go provider");
+    registry.registerProvider({ ...original });
+    const extension = loadExtension(registry);
+    await extension.start();
+
+    const expected = "Go Switch is off: another extension already replaces the opencode-go provider.";
+    expect(extension.notices).toEqual([{ message: expected, level: "warning" }]);
+    expect(await extension.command()).toBe(expected);
+    expect(extension.notices.at(-1)).toEqual({ message: expected, level: "warning" });
+    expect(await extension.tool()).toBe(expected);
+  });
+
+  test("steps aside when Pi has no opencode-go provider", async () => {
+    fakeGo(new Set());
+    const { registry } = await createRuntime(BOTH);
+    const withoutProvider = {
+      getRegisteredNativeProvider: () => undefined,
+      getRegisteredProviderConfig: () => undefined,
+      getProvider: () => undefined,
+    } as unknown as ModelRegistry;
+    const extension = loadExtension(withoutProvider);
+    await extension.start();
+
+    const expected = "Go Switch is off: Pi has no opencode-go provider in this session.";
+    expect(extension.notices).toEqual([{ message: expected, level: "warning" }]);
+    expect(await extension.command()).toBe(expected);
+    expect(extension.notices.at(-1)).toEqual({ message: expected, level: "warning" });
+    expect(await extension.tool()).toBe(expected);
+    expect(extension.complete("")).toBeNull();
+    // Ensure real registry was untouched.
+    expect(registry.getProvider(GO)).toBeDefined();
+  });
+
+  test("reports unstarted session as inactive with warning severity", async () => {
+    fakeGo(new Set());
+    const { registry } = await createRuntime(BOTH);
+    const extension = loadExtension(registry);
+
+    expect(await extension.command()).toBe("Go Switch is not active in this session.");
+    expect(extension.notices.at(-1)).toEqual({
+      message: "Go Switch is not active in this session.",
+      level: "warning",
+    });
+    expect(await extension.tool()).toBe("Go Switch is not active in this session.");
+    expect(extension.complete("")).toBeNull();
+  });
+});
+
+describe("command UX and shared contract", () => {
+  test("notifies with info for status and switches, and warning for refusals", async () => {
+    const limited = new Set([KEY_ONE]);
+    fakeGo(limited);
+    const { command, notices } = await startedWith(BOTH);
+
+    await command();
+    expect(notices.at(-1)?.level).toBe("info");
+
+    await command("two");
+    expect(notices.slice(-2)).toEqual([
+      { message: formatSwitchNotice("two", "explicitly selected"), level: "info" },
+      { message: expect.stringContaining("current: two - explicitly selected"), level: "info" },
+    ]);
+
+    const unknown = await command("missing");
+    expect(unknown).toStartWith("Refused: ");
+    expect(notices.at(-1)).toEqual({ message: unknown, level: "warning" });
+
+    const refused = await command("one");
+    expect(refused).toStartWith("Refused: ");
+    expect(notices.at(-1)).toEqual({ message: refused, level: "warning" });
+  });
+
+  test("tab-completes connected account labels by prefix without leaking keys", async () => {
+    const limited = new Set([KEY_ONE]);
+    fakeGo(limited);
+    const { command, complete } = await startedWith(BOTH);
+    await command();
+
+    const all = complete("");
+    expect(all).toEqual([
+      { value: "one", label: "one", description: expect.stringContaining("exhausted: monthly") },
+      { value: "two", label: "two", description: "eligible" },
+    ]);
+    expect(complete("  TW")).toEqual([{ value: "two", label: "two", description: "eligible" }]);
+    expect(complete("o")).toEqual([
+      { value: "one", label: "one", description: expect.stringContaining("exhausted: monthly") },
+    ]);
+    expect(complete("zzz")).toBeNull();
+    expect(JSON.stringify(all)).not.toContain(KEY_ONE);
+    expect(JSON.stringify(all)).not.toContain(KEY_TWO);
+  });
+
+  test("registers the shared go_accounts tool description and Pi tool annotations", async () => {
+    fakeGo(new Set());
+    const { toolDefinition } = await startedWith(BOTH);
+
+    expect(toolDefinition).toEqual({
+      name: "go_accounts",
+      description: GO_ACCOUNTS_TOOL_DESCRIPTION,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    });
   });
 });

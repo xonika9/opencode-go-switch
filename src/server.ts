@@ -8,6 +8,7 @@ import {
   VERSION,
 } from "./defaults.ts";
 import { Contract } from "./rpc.ts";
+import { GO_ACCOUNTS_TOOL_DESCRIPTION } from "./status.ts";
 import { createSwitcher } from "./switcher.ts";
 import type { SwitcherOptions } from "./switcher.ts";
 import type { AccountInfo } from "./types.ts";
@@ -134,8 +135,7 @@ export default Plugin.define({
       const tool = await ctx.tool.transform((editor) => {
         editor.add({
           name: "go_accounts",
-          description:
-            "List OpenCode Go accounts with their 5h, weekly, and monthly usage, and show which account is current. Pass select with an account label to make that account current; an exhausted, cooling-down, disabled, or invalid-key account is refused.",
+          description: GO_ACCOUNTS_TOOL_DESCRIPTION,
           input: toolInput,
           execute: async (value) => ({ content: await switcher.status(value.select) }),
         });
