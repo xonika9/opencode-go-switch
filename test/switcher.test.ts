@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import type { RetryInput } from "../src/switcher.ts";
+import { createSwitcher } from "../src/switcher.ts";
+import type { RetryInput, SwitcherOptions } from "../src/switcher.ts";
+import type { UsageResult } from "../src/usage.ts";
 import { createHarness, DAY, jsonRequest, keyOf, MINUTE, T0, usage, win } from "./support.ts";
+import type { FakeAccount, Notification } from "./support.ts";
 
 const provider = { providerID: "opencode-go" };
 
@@ -1061,5 +1064,412 @@ describe("hook safety", () => {
       attempt: 1,
       decision: { retry: true, delay: 500 },
     });
+  });
+});
+
+interface Deferred<T = void> {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+}
+
+function deferred<T = void>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+function createControlledHarness(input: {
+  readonly accounts: readonly FakeAccount[];
+  readonly stored?: string;
+  readonly usage?: Readonly<Record<string, UsageResult>>;
+  readonly usageThrows?: boolean;
+  readonly options?: Partial<SwitcherOptions>;
+  readonly onSaveCurrent?: (accountID: string) => Promise<void> | void;
+  readonly onActivate?: (accountID: string) => Promise<void> | void;
+  readonly onNotify?: (event: Notification) => Promise<void> | void;
+}) {
+  const usageResults = new Map<string, UsageResult>(Object.entries(input.usage ?? {}));
+  const keys = new Map(input.accounts.map((account) => [account.id, account.key] as const));
+  const saved: string[] = [];
+  const activated: string[] = [];
+  const notifications: Notification[] = [];
+  const sent: Array<string | null> = [];
+  let stored = input.stored;
+  let now = T0;
+
+  const switcher = createSwitcher({
+    now: () => now,
+    options: {
+      pollIntervalMs: 60_000,
+      fallbackCooldownMs: 15 * MINUTE,
+      usageTimeoutMs: 100,
+      limitUsageBudgetMs: 2_000,
+      version: "1.0.0",
+      connectHint: "Connect one in the test host.",
+      ...input.options,
+    },
+    loadAccounts: async () =>
+      input.accounts.map((account) => ({
+        id: account.id,
+        label: account.label,
+        disabled: account.disabled === true,
+      })),
+    resolveKey: async (accountID) => {
+      const key = keys.get(accountID);
+      return key === undefined ? undefined : { key };
+    },
+    readUsage: async (credential) => {
+      if (input.usageThrows === true) throw new Error("usage endpoint exploded");
+      const account = input.accounts.find((item) => item.key === credential.key);
+      return account === undefined ? { type: "unavailable" } : (usageResults.get(account.id) ?? { type: "unavailable" });
+    },
+    loadCurrent: async () => stored,
+    saveCurrent: async (accountID) => {
+      await input.onSaveCurrent?.(accountID);
+      stored = accountID;
+      saved.push(accountID);
+    },
+    activate: async (accountID) => {
+      await input.onActivate?.(accountID);
+      activated.push(accountID);
+    },
+    notify: async (event) => {
+      await input.onNotify?.(event);
+      notifications.push({ label: event.label, reason: event.reason });
+    },
+    fetch: async (request) => {
+      sent.push(keyOf(request.headers));
+      return new Response("ok", { status: 200 });
+    },
+  });
+
+  return {
+    switcher,
+    saved,
+    activated,
+    notifications,
+    sent,
+    stored: () => stored,
+    setUsage: (accountID: string, result: UsageResult) => usageResults.set(accountID, result),
+    setNow: (value: number) => {
+      now = value;
+    },
+  };
+}
+
+describe("switch serialization and bounded side effects", () => {
+  test("delayed saveCurrent/activate in onResponse serializes against status('cooper99') without leaving c95 persisted", async () => {
+    const c95SaveStarted = deferred();
+    const releaseC95Save = deferred();
+    const releaseC95Activate = deferred();
+    const harness = createControlledHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: headroom(20, T0 + 2 * DAY),
+        c95: headroom(20, T0 + 3 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+      options: { usageTimeoutMs: 1_000 },
+      onSaveCurrent: async (accountID) => {
+        if (accountID === "c95") {
+          c95SaveStarted.resolve();
+          await releaseC95Save.promise;
+        }
+      },
+      onActivate: async (accountID) => {
+        if (accountID === "c95") {
+          await releaseC95Activate.promise;
+        }
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const requestInput = { model: provider, request: jsonRequest() };
+    await harness.switcher.onRequest(requestInput);
+    expect(keyOf(requestInput.request.headers)).toBe(KEY_C9);
+
+    harness.setUsage("c9", exhaustedMonthly(T0 + 2 * DAY));
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    const responsePromise = harness.switcher.onResponse(responseInput);
+    await c95SaveStarted.promise;
+
+    const selectPromise = harness.switcher.status("cooper99");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(harness.saved).toEqual([]);
+    expect(harness.activated).toEqual([]);
+
+    releaseC95Save.resolve();
+    releaseC95Activate.resolve();
+    const [, selectText] = await Promise.all([responsePromise, selectPromise]);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent).toEqual([KEY_C95]);
+    expect(harness.stored()).toBe("c99");
+    expect(harness.stored()).not.toBe("c95");
+    expect(harness.saved).toEqual(["c95", "c99"]);
+    expect(harness.activated).toEqual(["c95", "c99"]);
+    expect(harness.notifications).toEqual([
+      { label: "cooper95", reason: "cooper9 monthly limit" },
+      { label: "cooper99", reason: "explicitly selected" },
+    ]);
+    expect(selectText).toContain("current: cooper99 - explicitly selected");
+    expect(selectText).toContain("cooper99 (current)");
+    expect(selectText).not.toContain("cooper95 (current)");
+  });
+
+  test("status('cooper99') holding the lock makes a racing onResponse reuse cooper99 instead of persisting cooper95", async () => {
+    const c99SaveStarted = deferred();
+    const releaseC99Save = deferred();
+    const harness = createControlledHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: headroom(20, T0 + 2 * DAY),
+        c95: headroom(20, T0 + 3 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+      options: { usageTimeoutMs: 1_000 },
+      onSaveCurrent: async (accountID) => {
+        if (accountID === "c99") {
+          c99SaveStarted.resolve();
+          await releaseC99Save.promise;
+        }
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const requestInput = { model: provider, request: jsonRequest() };
+    await harness.switcher.onRequest(requestInput);
+    expect(keyOf(requestInput.request.headers)).toBe(KEY_C9);
+
+    const selectPromise = harness.switcher.status("cooper99");
+    await c99SaveStarted.promise;
+
+    harness.setUsage("c9", exhaustedMonthly(T0 + 2 * DAY));
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    const responsePromise = harness.switcher.onResponse(responseInput);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(harness.saved).toEqual([]);
+
+    releaseC99Save.resolve();
+    const [selectText] = await Promise.all([selectPromise, responsePromise]);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent).toEqual([KEY_C99]);
+    expect(harness.stored()).toBe("c99");
+    expect(harness.saved).toEqual(["c99"]);
+    expect(harness.activated).toEqual(["c99"]);
+    expect(harness.notifications).toEqual([{ label: "cooper99", reason: "explicitly selected" }]);
+    expect(selectText).toContain("cooper99 (current)");
+    expect(selectText).not.toContain("cooper95 (current)");
+  });
+
+  test("two blocked onRequests racing with delayed saveCurrent/activate switch once, while a sticky onRequest stays lock-free", async () => {
+    const c95SaveStarted = deferred();
+    const releaseC95Save = deferred();
+    const releaseC95Activate = deferred();
+    const harness = createControlledHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: exhaustedMonthly(T0 + 2 * DAY),
+        c95: headroom(20, T0 + 3 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+      options: { usageTimeoutMs: 1_000 },
+      onSaveCurrent: async (accountID) => {
+        if (accountID === "c95") {
+          c95SaveStarted.resolve();
+          await releaseC95Save.promise;
+        }
+      },
+      onActivate: async (accountID) => {
+        if (accountID === "c95") {
+          await releaseC95Activate.promise;
+        }
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const first = { model: provider, request: jsonRequest() };
+    const second = { model: provider, request: jsonRequest() };
+    const firstPromise = harness.switcher.onRequest(first);
+    const secondPromise = harness.switcher.onRequest(second);
+    await c95SaveStarted.promise;
+
+    // A sticky request once current is already usable must not wait for serialize().
+    const sticky = { model: provider, request: jsonRequest() };
+    await harness.switcher.onRequest(sticky);
+    expect(keyOf(sticky.request.headers)).toBe(KEY_C95);
+    expect(harness.saved).toEqual([]);
+
+    releaseC95Save.resolve();
+    releaseC95Activate.resolve();
+    await Promise.all([firstPromise, secondPromise]);
+
+    expect(keyOf(first.request.headers)).toBe(KEY_C95);
+    expect(keyOf(second.request.headers)).toBe(KEY_C95);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.stored()).not.toBe("c9");
+    expect(harness.stored()).not.toBe("c99");
+    expect(harness.saved).toEqual(["c95"]);
+    expect(harness.activated).toEqual(["c95"]);
+    expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 monthly limit" }]);
+    const statusText = await harness.switcher.status();
+    expect(statusText).toContain("cooper95 (current)");
+    expect(statusText).not.toContain("cooper9 (current)");
+    expect(statusText).not.toContain("cooper99 (current)");
+  });
+
+  test("a never-settling activate or notify completes within usageTimeoutMs without wedging later switches", async () => {
+    const hangingActivate = createControlledHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: exhaustedMonthly(T0 + 2 * DAY),
+        c95: headroom(20, T0 + 3 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+      options: { usageTimeoutMs: 25 },
+      onActivate: (accountID) => (accountID === "c95" ? new Promise<void>(() => undefined) : undefined),
+    });
+    await hangingActivate.switcher.init();
+    await hangingActivate.switcher.refresh();
+
+    const req = { model: provider, request: jsonRequest() };
+    const startedReq = Date.now();
+    await hangingActivate.switcher.onRequest(req);
+    const reqElapsed = Date.now() - startedReq;
+
+    expect(reqElapsed).toBeGreaterThanOrEqual(20);
+    expect(reqElapsed).toBeLessThan(250);
+    expect(keyOf(req.request.headers)).toBe(KEY_C95);
+    expect(hangingActivate.stored()).toBe("c95");
+    expect(hangingActivate.notifications).toEqual([{ label: "cooper95", reason: "cooper9 monthly limit" }]);
+
+    // Subsequent switch must not be wedged by the timed-out activate().
+    const afterSelect = await hangingActivate.switcher.status("cooper99");
+    expect(hangingActivate.stored()).toBe("c99");
+    expect(hangingActivate.activated).toEqual(["c99"]);
+    expect(afterSelect).toContain("cooper99 (current)");
+    expect(afterSelect).not.toContain("cooper95 (current)");
+
+    const hangingNotify = createControlledHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: headroom(20, T0 + 2 * DAY),
+        c95: headroom(20, T0 + 3 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+      options: { usageTimeoutMs: 25 },
+      onNotify: (event) => (event.label === "cooper95" ? new Promise<void>(() => undefined) : undefined),
+    });
+    await hangingNotify.switcher.init();
+    await hangingNotify.switcher.refresh();
+
+    const firstReq = { model: provider, request: jsonRequest() };
+    await hangingNotify.switcher.onRequest(firstReq);
+    hangingNotify.setUsage("c9", exhaustedMonthly(T0 + 2 * DAY));
+    const firstResp = {
+      model: provider,
+      request: firstReq.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    const startedResp = Date.now();
+    await hangingNotify.switcher.onResponse(firstResp);
+    const respElapsed = Date.now() - startedResp;
+
+    expect(respElapsed).toBeGreaterThanOrEqual(20);
+    expect(respElapsed).toBeLessThan(250);
+    expect(firstResp.response.status).toBe(200);
+    expect(hangingNotify.sent).toEqual([KEY_C95]);
+    expect(hangingNotify.stored()).toBe("c95");
+    expect(hangingNotify.activated).toEqual(["c95"]);
+
+    // Subsequent response switch must still complete cleanly.
+    const secondReq = { model: provider, request: jsonRequest() };
+    await hangingNotify.switcher.onRequest(secondReq);
+    expect(keyOf(secondReq.request.headers)).toBe(KEY_C95);
+    hangingNotify.setUsage("c95", exhaustedMonthly(T0 + 3 * DAY));
+    const secondResp = {
+      model: provider,
+      request: secondReq.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    await hangingNotify.switcher.onResponse(secondResp);
+
+    expect(secondResp.response.status).toBe(200);
+    expect(hangingNotify.sent).toEqual([KEY_C95, KEY_C99]);
+    expect(hangingNotify.stored()).toBe("c99");
+    expect(hangingNotify.activated).toEqual(["c95", "c99"]);
+    expect(hangingNotify.notifications).toEqual([{ label: "cooper99", reason: "cooper95 monthly limit" }]);
+  }, 10_000);
+
+  test("a short cooldown that expires while waiting on serialize() still reports the captured cause", async () => {
+    const c9SaveStarted = deferred();
+    const releaseC9Save = deferred();
+    const harness = createControlledHarness({
+      accounts: allAccounts,
+      stored: "c99",
+      usageThrows: true,
+      options: { fallbackCooldownMs: 1_000, usageTimeoutMs: 1_000 },
+      onSaveCurrent: async (accountID) => {
+        if (accountID === "c9") {
+          c9SaveStarted.resolve();
+          await releaseC9Save.promise;
+        }
+      },
+    });
+    await harness.switcher.init();
+
+    // Hold serialize() while switching to cooper9 so onResponse must queue behind it.
+    const selectPromise = harness.switcher.status("cooper9");
+    await c9SaveStarted.promise;
+
+    const req = { model: provider, request: jsonRequest() };
+    await harness.switcher.onRequest(req);
+    expect(keyOf(req.request.headers)).toBe(KEY_C9);
+
+    const resp = {
+      model: provider,
+      request: req.request,
+      response: new Response("rate limited", { status: 429, headers: { "retry-after": "1" } }),
+    };
+    const responsePromise = harness.switcher.onResponse(resp);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Expire cooper9's 1s cooldown while onResponse is queued on serialize().
+    harness.setNow(T0 + 2_000);
+    releaseC9Save.resolve();
+    await Promise.all([selectPromise, responsePromise]);
+
+    expect(resp.response.status).toBe(200);
+    expect(harness.sent).toEqual([KEY_C95]);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.stored()).not.toBe("c9");
+    expect(harness.stored()).not.toBe("c99");
+    expect(harness.notifications).toEqual([
+      { label: "cooper9", reason: "explicitly selected" },
+      { label: "cooper95", reason: "cooper9 cooling down" },
+    ]);
+    const statusText = await harness.switcher.status();
+    expect(statusText).toContain("last switch: cooper9 → cooper95, cooper9 cooling down");
+    expect(statusText).not.toContain("cooper9 usage unknown");
+    expect(statusText).not.toContain("cooper9 has headroom");
   });
 });

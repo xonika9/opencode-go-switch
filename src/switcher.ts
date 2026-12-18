@@ -222,7 +222,7 @@ export function createSwitcher(deps: SwitcherDeps) {
     return withDeadline(startupPoll ?? refresh(), deps.options.usageTimeoutMs, () => undefined);
   }
 
-  /** Runs a decision alone, so two failures cannot both switch and both announce it. */
+  /** Runs a switch decision alone so concurrent switches cannot interleave or double-announce. */
   function serialize<T>(work: () => Promise<T>): Promise<T> {
     const run = deciding.then(work, work);
     deciding = run.catch(() => undefined);
@@ -237,14 +237,18 @@ export function createSwitcher(deps: SwitcherDeps) {
     }
   }
 
+  function runSideEffect(work: () => Promise<void> | void): Promise<void> {
+    return withDeadline(ignoreFailure(work), deps.options.usageTimeoutMs, () => undefined);
+  }
+
   async function switchTo(account: Account, reason: string, cause: string): Promise<void> {
     const previous = currentAccount()?.label ?? null;
     current = account.id;
     currentReason = reason;
     lastSwitch = { from: previous, to: account.label, cause, at: deps.now() };
-    await ignoreFailure(() => deps.saveCurrent(account.id));
-    await ignoreFailure(() => deps.activate(account.id));
-    await ignoreFailure(() => deps.notify({ label: account.label, reason: cause }));
+    await runSideEffect(() => deps.saveCurrent(account.id));
+    await runSideEffect(() => deps.activate(account.id));
+    await runSideEffect(() => deps.notify({ label: account.label, reason: cause }));
   }
 
   /** Frees the body of a retry response nobody will read. */
@@ -290,14 +294,15 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   /**
-   * Applies a 429/402 to one account. Returns false when a fresh usage read says the account still
-   * has headroom in every window (so the limit was not ours and the response should stand).
+   * Applies a 429/402 to one account. Returns the switch cause, or null when a fresh usage read
+   * says the account still has headroom in every window (so the limit was not ours and the response
+   * should stand).
    */
-  async function noteLimit(id: string | null, response: Response, reads: LimitReads): Promise<boolean> {
+  async function noteLimit(id: string | null, response: Response, reads: LimitReads): Promise<string | null> {
     const account = find(id);
-    if (account === undefined) return true;
+    if (account === undefined) return "limit";
     const credential = await keyFor(account.id);
-    if (credential === undefined) return true;
+    if (credential === undefined) return causeOf(account, classify(account, deps.now()));
     const now = deps.now();
     // Once the endpoint has timed out in this request, the next account would only wait out the same
     // budget before reaching the same cooldown, so it goes there directly.
@@ -308,23 +313,26 @@ export function createSwitcher(deps: SwitcherDeps) {
         });
     if (result.type === "usage") {
       recordUsage(account, result.usage, now);
-      if (exhaustedWindow(result.usage, now) !== null) {
+      const exhausted = exhaustedWindow(result.usage, now);
+      if (exhausted !== null) {
         void refresh();
-        return true;
+        return causeOf(account, { kind: "exhausted", label: exhausted.label, until: exhausted.until });
       }
       // Real headroom: the limit did not come from a Go window, so the response stands.
-      if (!anyWindowLimited(result.usage)) return false;
+      if (!anyWindowLimited(result.usage)) return null;
       // A window is still flagged although its reset has passed; set the account aside like any
       // unexplained limit rather than leaving the request on it.
     }
     if (result.type === "invalid-key") {
       account.invalidKey = true;
-      return true;
+      return causeOf(account, { kind: "invalid-key" });
     }
     const wait = retryAfterMs(response.headers.get("retry-after"), now);
-    account.cooldownUntil = now + (wait ?? deps.options.fallbackCooldownMs);
+    const until = now + (wait ?? deps.options.fallbackCooldownMs);
+    account.cooldownUntil = until;
     void refresh();
-    return true;
+    const state = classify(account, now);
+    return isUsable(state) ? causeOf(account, { kind: "cooldown", until }) : causeOf(account, state);
   }
 
   async function refreshIfStale(): Promise<boolean> {
@@ -350,27 +358,50 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   /** Makes the named account current, or returns the refusal to print above the status. */
-  async function selectByLabel(wanted: string): Promise<string | null> {
-    const lower = wanted.toLowerCase();
-    const matches = accounts.filter((account) => account.label.toLowerCase() === lower);
-    if (matches.length === 0) {
-      return formatUnknownLabel(
-        wanted,
-        accounts.map((account) => account.label),
-      );
-    }
-    if (matches.length > 1) {
-      return formatAmbiguousLabel(
-        wanted,
-        matches.map((account) => account.label),
-      );
-    }
-    const target = matches[0]!;
-    const now = deps.now();
-    const state = classify(target, now);
-    if (!isUsable(state)) return formatRefusal(target.label, state, now);
-    if (target.id !== current) await switchTo(target, EXPLICIT, EXPLICIT);
-    return null;
+  function selectByLabel(wanted: string): Promise<string | null> {
+    return serialize(async () => {
+      const lower = wanted.toLowerCase();
+      const matches = accounts.filter((account) => account.label.toLowerCase() === lower);
+      if (matches.length === 0) {
+        return formatUnknownLabel(
+          wanted,
+          accounts.map((account) => account.label),
+        );
+      }
+      if (matches.length > 1) {
+        return formatAmbiguousLabel(
+          wanted,
+          matches.map((account) => account.label),
+        );
+      }
+      const target = matches[0]!;
+      const now = deps.now();
+      const state = classify(target, now);
+      if (!isUsable(state)) return formatRefusal(target.label, state, now);
+      if (target.id !== current) await switchTo(target, EXPLICIT, EXPLICIT);
+      return null;
+    });
+  }
+
+  /** Serializes startup or blocked-account switches for `onRequest`, re-checking current state under the lock. */
+  function chooseForRequest(): Promise<Account | undefined> {
+    return serialize(async () => {
+      const now = deps.now();
+      const active = currentAccount();
+      if (active === undefined) {
+        const picked = pickNext(accounts, now);
+        if (picked === undefined) return undefined;
+        await switchTo(picked, STARTUP, STARTUP);
+        return picked;
+      }
+      const state = classify(active, now);
+      if (isUsable(state)) return active;
+      const next = pickNext(accounts, now);
+      if (next === undefined) return undefined;
+      const cause = causeOf(active, state);
+      await switchTo(next, `switched: ${cause}`, cause);
+      return next;
+    });
   }
 
   async function begin(): Promise<void> {
@@ -436,10 +467,8 @@ export function createSwitcher(deps: SwitcherDeps) {
           if (chosen !== undefined && usableAsCurrent(chosen, deps.now())) {
             account = chosen;
           } else {
-            const picked = pickNext(accounts, deps.now());
-            if (picked === undefined) return;
-            await switchTo(picked, STARTUP, STARTUP);
-            account = picked;
+            account = await chooseForRequest();
+            if (account === undefined) return;
           }
         } else {
           const now = deps.now();
@@ -447,11 +476,8 @@ export function createSwitcher(deps: SwitcherDeps) {
           if (isUsable(state)) {
             currentReason = state.kind === "eligible" ? STICKY : STICKY_UNKNOWN;
           } else {
-            const next = pickNext(accounts, now);
-            if (next === undefined) return;
-            const cause = causeOf(account, state);
-            await switchTo(next, `switched: ${cause}`, cause);
-            account = next;
+            account = await chooseForRequest();
+            if (account === undefined) return;
           }
         }
 
@@ -487,17 +513,22 @@ export function createSwitcher(deps: SwitcherDeps) {
           const reads: LimitReads = { slow: false };
 
           for (let step = 0; step <= accounts.length; step++) {
+            let cause: string;
             if (response.status === 403) {
               if (response !== first) input.response = response;
               return;
             }
             if (response.status === 401) {
               markInvalid(accountID);
+              const failed = find(accountID);
+              cause = failed === undefined ? "limit" : causeOf(failed, { kind: "invalid-key" });
             } else if (response.status === 429 || response.status === 402) {
-              if (!(await noteLimit(accountID, response, reads))) {
+              const limitCause = await noteLimit(accountID, response, reads);
+              if (limitCause === null) {
                 if (response !== first) input.response = response;
                 return;
               }
+              cause = limitCause;
             } else {
               if (response !== first) input.response = response;
               return;
@@ -516,8 +547,6 @@ export function createSwitcher(deps: SwitcherDeps) {
               }
               const next = pickNext(accounts, now, tried);
               if (next === undefined) return undefined;
-              const failed = find(accountID);
-              const cause = failed === undefined ? "limit" : causeOf(failed, classify(failed, now));
               await switchTo(next, `switched: ${cause}`, cause);
               return next;
             });
