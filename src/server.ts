@@ -61,13 +61,17 @@ export default Plugin.define({
     let connections = new Map<string, IntegrationConnection>();
     const disposers: Array<() => Promise<void> | void> = [];
     let emitSwitch: ((event: { label: string; reason: string }) => Promise<void>) | undefined;
+    let disposed = false;
+    let cleanedUp: Promise<void> | undefined;
 
     const switcher = createSwitcher({
       now: () => Date.now(),
       fetch: (request) => globalThis.fetch(request),
       options,
       loadAccounts: async (): Promise<readonly AccountInfo[]> => {
+        if (disposed) return [];
         const result = await ctx.integration.get({ integrationID: options.integrationID });
+        if (disposed) return [];
         const next = new Map<string, IntegrationConnection>();
         const infos: AccountInfo[] = [];
         for (const connection of result.data.connections) {
@@ -80,6 +84,7 @@ export default Plugin.define({
             disabled: connection.status != null,
           });
         }
+        if (disposed) return [];
         connections = next;
         return infos;
       },
@@ -90,11 +95,12 @@ export default Plugin.define({
         if (value?.type !== "key") return undefined;
         return { key: value.key, metadata: value.metadata };
       },
-      readUsage: (credential) =>
+      readUsage: (credential, signal) =>
         fetchUsage(credential, {
           fetch: (url, init) => globalThis.fetch(url, init),
           url: options.usageUrl,
           timeoutMs: options.usageTimeoutMs,
+          signal,
         }),
       activate: (accountID) => ctx.credential.activate({ credentialID: accountID }),
       loadCurrent: async () => {
@@ -107,8 +113,16 @@ export default Plugin.define({
       },
     });
 
-    const disposeAll = async (): Promise<void> => {
-      await Promise.allSettled(disposers.map((dispose) => Promise.resolve().then(dispose)));
+    const cleanup = (): Promise<void> => {
+      cleanedUp ??= (async () => {
+        disposed = true;
+        emitSwitch = undefined;
+        await switcher.stop();
+        connections.clear();
+        const pending = disposers.splice(0);
+        await Promise.allSettled(pending.map((dispose) => Promise.resolve().then(dispose)));
+      })();
+      return cleanedUp;
     };
 
     const addHook = async (register: () => Promise<Disposable>): Promise<void> => {
@@ -156,14 +170,10 @@ export default Plugin.define({
 
       void switcher.start().catch(() => undefined);
     } catch (error) {
-      await switcher.stop();
-      await disposeAll();
+      await cleanup();
       throw error;
     }
 
-    return async () => {
-      await switcher.stop();
-      await disposeAll();
-    };
+    return cleanup;
   },
 });

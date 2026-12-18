@@ -96,7 +96,10 @@ export interface FetchUsageOptions {
   readonly url: string;
   readonly timeoutMs: number;
   readonly maxBytes?: number;
+  readonly signal?: AbortSignal | undefined;
 }
+
+type TimeoutHandle = ReturnType<typeof setTimeout> & { unref?: () => void };
 
 function parseSafeHttpsUrl(raw: string): URL | null {
   let parsed: URL;
@@ -270,19 +273,24 @@ export async function fetchUsage(
   credential: UsageCredential,
   options: FetchUsageOptions,
 ): Promise<UsageResult> {
+  if (options.signal?.aborted) return unavailable;
   const url = usageUrl(credential, options.url);
   if (url === null) return unavailable;
   const controller = new AbortController();
-  let timedOut = false;
-  let onTimeout: (() => void) | undefined;
+  const external = options.signal;
+  let stopped = false;
+  let triggerAbort: ((reason?: unknown) => void) | undefined;
   const aborted = new Promise<"aborted">((resolve) => {
-    onTimeout = () => {
-      timedOut = true;
-      controller.abort();
+    triggerAbort = (reason?: unknown) => {
+      stopped = true;
+      controller.abort(reason);
       resolve("aborted");
     };
   });
-  const timer = setTimeout(() => onTimeout?.(), normalizeTimeoutMs(options.timeoutMs));
+  const onAbort = (): void => triggerAbort?.(external?.reason);
+  external?.addEventListener("abort", onAbort, { once: true });
+  const timer: TimeoutHandle = setTimeout(() => triggerAbort?.(), normalizeTimeoutMs(options.timeoutMs));
+  timer.unref?.();
   try {
     const fetchPromise = options.fetch(url, {
       method: "GET",
@@ -290,16 +298,16 @@ export async function fetchUsage(
       redirect: "manual",
       signal: controller.signal,
     });
-    // Release any late response body and suppress late rejections if the timeout fires first.
+    // Release any late response body and suppress late rejections if the timeout or abort fires first.
     void fetchPromise.then(
       (late) => {
-        if (timedOut) cancelBody(late.body);
+        if (stopped) cancelBody(late.body);
       },
       () => undefined,
     );
     const fetched = await Promise.race([fetchPromise, aborted]);
     if (fetched === "aborted") return unavailable;
-    if (timedOut) {
+    if (stopped) {
       cancelBody(fetched.body);
       return unavailable;
     }
@@ -326,6 +334,7 @@ export async function fetchUsage(
     return unavailable;
   } finally {
     clearTimeout(timer);
+    external?.removeEventListener("abort", onAbort);
   }
 }
 

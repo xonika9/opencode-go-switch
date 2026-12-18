@@ -100,11 +100,12 @@ function createOwner(registry: ExtensionContext["modelRegistry"], original: Prov
     },
     loadAccounts: () => accounts.load(),
     resolveKey: (accountID) => accounts.resolve(accountID),
-    readUsage: (credential) =>
+    readUsage: (credential, signal) =>
       fetchUsage(credential, {
         fetch: (url, init) => globalThis.fetch(url, init),
         url: DEFAULT_USAGE_URL,
         timeoutMs: DEFAULT_USAGE_TIMEOUT_MS,
+        signal,
       }),
     // Pi has no active credential among several; the transport alone decides.
     activate: async () => undefined,
@@ -154,14 +155,15 @@ function createOwner(registry: ExtensionContext["modelRegistry"], original: Prov
       if (teardown !== undefined) return undefined;
       const entry = { ui };
       attachments.add(entry);
-      let disposed = false;
+      let disposing: Promise<void> | undefined;
       return {
         switcher,
-        async dispose() {
-          if (disposed) return;
-          disposed = true;
-          attachments.delete(entry);
-          if (attachments.size === 0) await close();
+        dispose() {
+          disposing ??= (async () => {
+            attachments.delete(entry);
+            if (attachments.size === 0) await close();
+          })();
+          return disposing;
         },
       };
     },

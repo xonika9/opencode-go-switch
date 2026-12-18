@@ -33,8 +33,8 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-function stubFetch(respond: (url: string) => Response | Promise<Response>): void {
-  globalThis.fetch = (async (url: string) => respond(url)) as unknown as typeof fetch;
+function stubFetch(respond: (url: string, init?: RequestInit) => Response | Promise<Response>): void {
+  globalThis.fetch = (async (url: string, init?: RequestInit) => respond(url, init)) as unknown as typeof fetch;
 }
 
 function expectDisposed(actual: readonly string[], expected: readonly string[]): void {
@@ -513,6 +513,38 @@ describe("server plugin wiring", () => {
 
     await expect(plugin.setup(fake.ctx as never)).rejects.toThrow("tool registration refused");
     expectDisposed(fake.disposed, ["http.request", "http.response", "retry"]);
+  });
+
+  test("calling cleanup twice runs each disposer once and aborts in-flight usage reads", async () => {
+    const signals: AbortSignal[] = [];
+    stubFetch((_url, init) => {
+      if (init?.signal !== undefined && init.signal !== null) signals.push(init.signal);
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
+          once: true,
+        });
+      });
+    });
+    const fake = fakeContext({ pollIntervalMs: 0 });
+    const plugin = await loadServer();
+    const cleanup = await plugin.setup(fake.ctx as never);
+
+    await waitFor(() => signals.length >= 2, 1_000);
+    expect(signals.length).toBeGreaterThanOrEqual(2);
+    expect(signals.every((signal) => !signal.aborted)).toBe(true);
+
+    await Promise.all([cleanup?.(), cleanup?.()]);
+    await cleanup?.();
+
+    expect(fake.disposed).toHaveLength(5);
+    expectDisposed(fake.disposed, ["http.request", "http.response", "retry", "tool", "rpc"]);
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+
+    // After cleanup, emitSwitch and connections are cleared so no switch events or key writes occur.
+    const input = requestInput();
+    await fake.hooks[0]?.run(input);
+    expect(input.request.headers.get("authorization")).toBe("Bearer managed");
+    expect(fake.events).toEqual([]);
   });
 });
 

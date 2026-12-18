@@ -25,7 +25,10 @@ export function usage(input: {
   };
 }
 
-export function jsonRequest(header: "x-api-key" | "authorization" | "both" = "authorization"): Request {
+export function jsonRequest(
+  header: "x-api-key" | "authorization" | "both" = "authorization",
+  signal?: AbortSignal,
+): Request {
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (header === "authorization" || header === "both") headers["authorization"] = "Bearer opencode-managed";
   if (header === "x-api-key" || header === "both") headers["x-api-key"] = "opencode-managed";
@@ -33,6 +36,7 @@ export function jsonRequest(header: "x-api-key" | "authorization" | "both" = "au
     method: "POST",
     headers,
     body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }] }),
+    signal,
   });
 }
 
@@ -78,6 +82,8 @@ export interface HarnessOptions {
   /** Per-account delay before a usage read answers, in milliseconds. */
   readonly usageDelayMs?: Readonly<Record<string, number>>;
   readonly onReadUsage?: (accountID: string) => void | Promise<void>;
+  /** Artificial delay before `loadAccounts` resolves, in milliseconds. */
+  readonly loadAccountsDelayMs?: number;
   readonly unresolvable?: readonly string[];
   readonly resolveThrows?: boolean;
   readonly loadAccountsFails?: boolean;
@@ -103,8 +109,11 @@ export interface Harness {
   /** Number of times `loadAccounts` was called. */
   loadCount(): number;
   setLoadAccountsFails(fails: boolean): void;
+  /** Signals passed to `readUsage`, in order. */
+  readonly readSignals: Array<{ readonly accountID: string; readonly signal: AbortSignal | undefined }>;
   stored(): string | undefined;
   setUsage(accountID: string, result: UsageResult): void;
+  setStall(accountID: string, stalled: boolean): void;
   setNow(value: number): void;
   now(): number;
   addAccount(account: FakeAccount): void;
@@ -125,6 +134,7 @@ export function createHarness(input: HarnessOptions): Harness {
   const unresolvable = new Set<string>(input.unresolvable ?? []);
   const resolveThrowsFor = new Set<string>();
   const usageResults = new Map<string, UsageResult>(Object.entries(input.usage ?? {}));
+  const stalled = new Set<string>(input.usageStalls ?? []);
   const sent: SentRequest[] = [];
   const activated: string[] = [];
   const notifications: Notification[] = [];
@@ -132,6 +142,7 @@ export function createHarness(input: HarnessOptions): Harness {
   const reads: string[] = [];
   let loadAccountsFails = input.loadAccountsFails === true;
   let loads = 0;
+  const readSignals: Array<{ readonly accountID: string; readonly signal: AbortSignal | undefined }> = [];
   let stored: string | undefined = input.stored;
   let now = T0;
 
@@ -158,6 +169,9 @@ export function createHarness(input: HarnessOptions): Harness {
     },
     loadAccounts: async () => {
       loads += 1;
+      if ((input.loadAccountsDelayMs ?? 0) > 0) {
+        await new Promise((resolve) => setTimeout(resolve, input.loadAccountsDelayMs));
+      }
       if (loadAccountsFails) throw new Error("account store unavailable");
       if (input.loadAccounts !== undefined) return await input.loadAccounts(defaultAccounts);
       return defaultAccounts();
@@ -173,17 +187,24 @@ export function createHarness(input: HarnessOptions): Harness {
       if (input.resolveKey !== undefined) return await input.resolveKey(accountID, fallback);
       return fallback();
     },
-    readUsage: async (credential) => {
+    readUsage: async (credential, signal) => {
       if (input.usageThrows === true) throw new Error("usage endpoint exploded");
       const account = byKey(credential.key);
       if (account === undefined) return { type: "unavailable" };
       reads.push(account.id);
+      readSignals.push({ accountID: account.id, signal });
       if (input.onReadUsage !== undefined) await input.onReadUsage(account.id);
       if (input.readUsage !== undefined) {
         return await input.readUsage(account.id, () => usageResults.get(account.id) ?? { type: "unavailable" });
       }
-      if (input.usageStalls?.includes(account.id) === true) {
-        return await new Promise<UsageResult>(() => undefined);
+      if (stalled.has(account.id)) {
+        return await new Promise<UsageResult>((resolve) => {
+          if (signal?.aborted) {
+            resolve({ type: "unavailable" });
+            return;
+          }
+          signal?.addEventListener("abort", () => resolve({ type: "unavailable" }), { once: true });
+        });
       }
       const delay = input.usageDelayMs?.[account.id] ?? 0;
       if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
@@ -228,8 +249,13 @@ export function createHarness(input: HarnessOptions): Harness {
     setLoadAccountsFails: (fails) => {
       loadAccountsFails = fails;
     },
+    readSignals,
     stored: () => stored,
     setUsage: (accountID, result) => usageResults.set(accountID, result),
+    setStall: (accountID, isStalled) => {
+      if (isStalled) stalled.add(accountID);
+      else stalled.delete(accountID);
+    },
     setNow: (value) => {
       now = value;
     },
