@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Fixed
+
+- `go_accounts` now syncs connected accounts before checking staleness, stops treating unavailable usage polls as fresh, and refreshes accounts after backward clock jumps, elapsed window resets, or invalid-key recovery.
+
 ## 26.11.2201 - 2026-11-22
 
 ### Added

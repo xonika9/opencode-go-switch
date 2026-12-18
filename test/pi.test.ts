@@ -253,10 +253,32 @@ describe("accounts", () => {
       notify: () => undefined,
     });
 
-    expect(await tool({ select: "two" })).toContain("current: two - explicitly selected");
+    const selected = await tool({ select: "two" });
+    expect(selected).toContain("current: two - explicitly selected");
+    expect(selected).toContain("two (current) - eligible");
+    expect(selected).toContain("monthly 10%");
+    expect(selected).not.toContain("usage unknown");
     expect(registry.getProvider("opencode-go-3")).toBeDefined();
     await ask(registry);
     expect(sent.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${KEY_TWO}`]);
+  });
+
+  test("logging in from zero accounts shows parsed usage on the first status check", async () => {
+    fakeGo(new Set());
+    const { runtime, command } = await startedWith({});
+    expect(await command()).toContain("No OpenCode Go keys are connected");
+
+    const answers: Record<string, string> = { text: "one", secret: KEY_ONE };
+    await runtime.login(GO, "api_key", {
+      prompt: async (prompt: AuthPrompt) => answers[prompt.type] ?? "",
+      notify: () => undefined,
+    });
+
+    const text = await command();
+    expect(text).toContain("OpenCode Go accounts (1 connected)");
+    expect(text).toContain("eligible");
+    expect(text).toContain("monthly 10%");
+    expect(text).not.toContain("usage unknown");
   });
 
   test("an account behind a gap in the slots is still connected", async () => {
