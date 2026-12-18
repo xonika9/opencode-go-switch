@@ -6,12 +6,12 @@ import {
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_USAGE_TIMEOUT_MS,
   VERSION,
-} from "./defaults.ts";
-import { Contract } from "./rpc.ts";
-import { createSwitcher } from "./switcher.ts";
-import type { SwitcherOptions } from "./switcher.ts";
-import type { AccountInfo } from "./types.ts";
-import { DEFAULT_USAGE_URL, fetchUsage } from "./usage.ts";
+} from "./defaults.js";
+import { Contract } from "./rpc.js";
+import { createSwitcher } from "./switcher.js";
+import type { SwitcherOptions } from "./switcher.js";
+import type { AccountInfo } from "./types.js";
+import { DEFAULT_USAGE_URL, fetchUsage } from "./usage.js";
 
 type Context = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0];
 type IntegrationConnection = Awaited<ReturnType<Context["integration"]["get"]>>["data"]["connections"][number];
@@ -21,7 +21,7 @@ const STORAGE_KEY = "opencode-go-switch.current";
 
 const toolInput = Schema.Struct({ select: Schema.optional(Schema.String) });
 
-interface Options extends SwitcherOptions {
+export interface Options extends SwitcherOptions {
   readonly usageUrl: string;
   readonly integrationID: string;
   readonly providerID: string;

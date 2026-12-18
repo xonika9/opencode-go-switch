@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Fixed
+
+- Built `.d.ts` declaration files now use `.js` relative specifiers instead of `.ts`, fixing downstream TypeScript `moduleResolution: "nodenext"` and `"node16"` consumers, and `Options` is exported from `opencode-go-switch/server`.
+- Marked `@opencode/plugin` and `effect` as optional peer dependencies for Pi-only installs and exposed `./package.json` in package `exports`.
+
 ## 26.11.2201 - 2026-11-22
 
 ### Added

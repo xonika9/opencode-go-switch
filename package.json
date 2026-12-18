@@ -47,7 +47,8 @@
     "./pi": {
       "types": "./dist/pi.d.ts",
       "import": "./dist/pi.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "pi": {
     "extensions": [
@@ -69,8 +70,9 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "check": "bun run typecheck && bun test",
-    "build": "tsc -p tsconfig.build.json",
-    "prepublishOnly": "bun run check && bun run build"
+    "build": "bun -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "verify:exports": "bun scripts/verify-exports.mjs",
+    "prepublishOnly": "bun run check && bun run build && bun run verify:exports"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -84,6 +86,12 @@
       "optional": true
     },
     "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@opencode/plugin": {
+      "optional": true
+    },
+    "effect": {
       "optional": true
     },
     "typebox": {

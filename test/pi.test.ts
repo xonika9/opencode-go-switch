@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { Api, ApiKeyCredential, AuthPrompt, Model } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import goSwitch from "../src/pi.ts";
+import goSwitch from "../src/pi.js";
 
 /*
  * The registry, the provider, and the protocol adapters are Pi's own; only the extension host around

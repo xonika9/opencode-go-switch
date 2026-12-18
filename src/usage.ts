@@ -1,4 +1,4 @@
-import type { Usage, UsageWindow } from "./types.ts";
+import type { Usage, UsageWindow } from "./types.js";
 
 const USAGE_PATH = "/zen/go/v1/usage";
 

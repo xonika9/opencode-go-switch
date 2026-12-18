@@ -1,4 +1,4 @@
-import type { Account, Usage, WindowName } from "./types.ts";
+import type { Account, Usage, WindowName } from "./types.js";
 
 export interface WindowSpec {
   readonly key: WindowName;

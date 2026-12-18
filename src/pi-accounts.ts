@@ -1,6 +1,6 @@
 import type { ApiKeyAuth, AuthResult, Provider } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
-import type { AccountInfo } from "./types.ts";
+import type { AccountInfo } from "./types.js";
 
 export const PROVIDER_ID = "opencode-go";
 /** Accounts Pi can hold: its own OpenCode Go login plus the extra slots. */

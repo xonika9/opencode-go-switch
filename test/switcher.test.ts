@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { RetryInput } from "../src/switcher.ts";
-import { createHarness, DAY, jsonRequest, keyOf, MINUTE, T0, usage, win } from "./support.ts";
+import type { RetryInput } from "../src/switcher.js";
+import { createHarness, DAY, jsonRequest, keyOf, MINUTE, T0, usage, win } from "./support.js";
 
 const provider = { providerID: "opencode-go" };
 

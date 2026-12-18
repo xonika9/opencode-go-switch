@@ -1,6 +1,6 @@
-import { classify, isUsable, monthlyReset, WINDOWS } from "./select.ts";
-import type { Block, Classification } from "./select.ts";
-import type { Account } from "./types.ts";
+import { classify, isUsable, monthlyReset, WINDOWS } from "./select.js";
+import type { Block, Classification } from "./select.js";
+import type { Account } from "./types.js";
 
 /** The most recent switch, kept apart from the current reason so a status still explains it later. */
 export interface LastSwitch {

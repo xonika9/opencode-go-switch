@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin/tui";
-import { Contract } from "./rpc.ts";
+import { Contract } from "./rpc.js";
 
 export default Plugin.define({
   id: "opencode-go-switch-tui",

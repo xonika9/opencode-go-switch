@@ -7,13 +7,13 @@ import {
   isUsable,
   pickNext,
   usableAsCurrent,
-} from "./select.ts";
-import { formatAmbiguousLabel, formatRefusal, formatStatus, formatUnknownLabel } from "./status.ts";
-import type { LastSwitch } from "./status.ts";
-import { createAccount } from "./types.ts";
-import type { Account, AccountInfo, Usage } from "./types.ts";
-import type { UsageCredential, UsageResult } from "./usage.ts";
-import { retryAfterMs } from "./usage.ts";
+} from "./select.js";
+import { formatAmbiguousLabel, formatRefusal, formatStatus, formatUnknownLabel } from "./status.js";
+import type { LastSwitch } from "./status.js";
+import { createAccount } from "./types.js";
+import type { Account, AccountInfo, Usage } from "./types.js";
+import type { UsageCredential, UsageResult } from "./usage.js";
+import { retryAfterMs } from "./usage.js";
 
 export interface SwitcherOptions {
   readonly pollIntervalMs: number;

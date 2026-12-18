@@ -1,4 +1,4 @@
-import type { Switcher } from "./switcher.ts";
+import type { Switcher } from "./switcher.js";
 
 /**
  * A fetch that runs every request through the switcher's hooks, for hosts that let a plugin supply the

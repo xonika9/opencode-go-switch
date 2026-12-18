@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_USAGE_URL, fetchUsage, MAX_USAGE_BYTES, parseUsage, retryAfterMs } from "../src/usage.ts";
-import type { FetchLike, UsageCredential, UsageResult } from "../src/usage.ts";
+import { DEFAULT_USAGE_URL, fetchUsage, MAX_USAGE_BYTES, parseUsage, retryAfterMs } from "../src/usage.js";
+import type { FetchLike, UsageCredential, UsageResult } from "../src/usage.js";
 
 const KEY = "key-a";
 
