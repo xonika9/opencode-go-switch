@@ -7,6 +7,11 @@ export const DEFAULT_USAGE_URL = `https://opencode.ai${USAGE_PATH}`;
 /** Enforced while reading the body, so a lying Content-Length cannot get past it. */
 export const MAX_USAGE_BYTES = 64 * 1024;
 
+const DEFAULT_TIMEOUT_MS = 5_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const RAW_ORG_CONTROL_CHARS = /[\x00-\x08\x0a-\x1f\x7f]/;
+const ORG_CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+
 export type UsageResult =
   | { readonly type: "usage"; readonly usage: Usage }
   | { readonly type: "invalid-key" }
@@ -75,60 +80,153 @@ export interface FetchUsageOptions {
   readonly maxBytes?: number;
 }
 
-/**
- * The usage URL for one credential, or null when it cannot be used safely. A credential that names a
- * server is read from that server's origin, so the key only ever travels to an https origin.
- */
-function usageUrl(credential: UsageCredential, configuredUrl: string): string | null {
-  const server = credential.metadata?.server;
-  let raw = configuredUrl;
-  if (typeof server === "string") {
-    let origin: string;
-    try {
-      origin = new URL(server).origin;
-    } catch {
-      return null;
-    }
-    raw = `${origin}${USAGE_PATH}`;
-  }
+function parseSafeHttpsUrl(raw: string): URL | null {
   let parsed: URL;
   try {
     parsed = new URL(raw);
   } catch {
     return null;
   }
-  return parsed.protocol === "https:" ? parsed.toString() : null;
+  if (parsed.protocol !== "https:") return null;
+  if (parsed.username !== "" || parsed.password !== "") return null;
+  return parsed;
 }
 
-/** Reads at most `maxBytes` of the body and returns null when the limit is crossed. */
-async function readCapped(response: Response, maxBytes: number): Promise<string | null> {
+/**
+ * The usage URL for one credential, or null when it cannot be used safely. A credential that names a
+ * server is read from that server's origin, so the key only ever travels to an https origin.
+ */
+function usageUrl(credential: UsageCredential, configuredUrl: string): string | null {
+  const server = credential.metadata?.server;
+  if (server !== undefined && server !== null) {
+    if (typeof server !== "string") return null;
+    const trimmed = server.trim();
+    if (trimmed !== "") {
+      const serverUrl = parseSafeHttpsUrl(trimmed);
+      if (serverUrl === null) return null;
+      return `${serverUrl.origin}${USAGE_PATH}`;
+    }
+  }
+  const parsed = parseSafeHttpsUrl(configuredUrl.trim());
+  return parsed === null ? null : parsed.toString();
+}
+
+function normalizeMaxBytes(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return MAX_USAGE_BYTES;
+  return value;
+}
+
+function normalizeTimeoutMs(value: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_TIMEOUT_MS;
+  return Math.min(MAX_TIMEOUT_MS, Math.max(1, Math.floor(value)));
+}
+
+function cancelBody(body: ReadableStream<Uint8Array> | null): void {
+  if (body === null) return;
+  try {
+    void body.cancel().catch(() => undefined);
+  } catch {
+    // Ignore synchronous cancellation failures on locked or closed streams.
+  }
+}
+
+function cancelReader(reader: ReadableStreamDefaultReader<Uint8Array>): void {
+  try {
+    void reader.cancel().catch(() => undefined);
+  } catch {
+    // Ignore synchronous cancellation failures.
+  }
+}
+
+/** Reads at most `maxBytes` of the body and returns null when the limit or abort signal is reached. */
+async function readCapped(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<string | null> {
+  if (signal.aborted) {
+    cancelBody(response.body);
+    return null;
+  }
   const declared = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) return null;
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    cancelBody(response.body);
+    return null;
+  }
   if (response.body === null) return null;
-  const reader = response.body.getReader();
+
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    reader = response.body.getReader();
+  } catch {
+    cancelBody(response.body);
+    return null;
+  }
+
+  let cancelled = false;
+  const cancelOnce = () => {
+    if (cancelled) return;
+    cancelled = true;
+    cancelReader(reader);
+  };
+
+  let abortResolve: (() => void) | undefined;
+  const abortPromise = new Promise<"aborted">((resolve) => {
+    abortResolve = () => resolve("aborted");
+  });
+  const onAbort = () => {
+    cancelOnce();
+    abortResolve?.();
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
     for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBytes) {
-        await reader.cancel().catch(() => undefined);
+      if (signal.aborted) {
+        cancelOnce();
         return null;
       }
-      chunks.push(value);
+      const readPromise = reader.read();
+      void readPromise.catch(() => undefined);
+      const step = await Promise.race([readPromise, abortPromise]);
+      if (step === "aborted") {
+        cancelOnce();
+        return null;
+      }
+      if (step.done) break;
+      if (step.value === undefined) continue;
+      size += step.value.byteLength;
+      if (size > maxBytes) {
+        cancelOnce();
+        return null;
+      }
+      chunks.push(step.value);
     }
   } catch {
+    cancelOnce();
     return null;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors on custom or already-released readers.
+    }
   }
+
   const bytes = new Uint8Array(size);
   let offset = 0;
   for (const chunk of chunks) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(bytes);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
 }
 
 function requestHeaders(credential: UsageCredential): Record<string, string> {
@@ -137,7 +235,12 @@ function requestHeaders(credential: UsageCredential): Record<string, string> {
     accept: "application/json",
   };
   const orgID = credential.metadata?.orgID;
-  if (typeof orgID === "string") headers["x-opencode-org-id"] = orgID;
+  if (typeof orgID === "string" && !RAW_ORG_CONTROL_CHARS.test(orgID)) {
+    const trimmed = orgID.trim();
+    if (trimmed !== "" && !ORG_CONTROL_CHARS.test(trimmed)) {
+      headers["x-opencode-org-id"] = trimmed;
+    }
+  }
   return headers;
 }
 
@@ -152,23 +255,46 @@ export async function fetchUsage(
   const url = usageUrl(credential, options.url);
   if (url === null) return unavailable;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(1, options.timeoutMs));
+  let timedOut = false;
+  let onTimeout: (() => void) | undefined;
+  const aborted = new Promise<"aborted">((resolve) => {
+    onTimeout = () => {
+      timedOut = true;
+      controller.abort();
+      resolve("aborted");
+    };
+  });
+  const timer = setTimeout(() => onTimeout?.(), normalizeTimeoutMs(options.timeoutMs));
   try {
-    const response = await options.fetch(url, {
+    const fetchPromise = options.fetch(url, {
       method: "GET",
       headers: requestHeaders(credential),
       redirect: "manual",
       signal: controller.signal,
     });
+    // Release any late response body and suppress late rejections if the timeout fires first.
+    void fetchPromise.then(
+      (late) => {
+        if (timedOut) cancelBody(late.body);
+      },
+      () => undefined,
+    );
+    const fetched = await Promise.race([fetchPromise, aborted]);
+    if (fetched === "aborted") return unavailable;
+    if (timedOut) {
+      cancelBody(fetched.body);
+      return unavailable;
+    }
+    const response = fetched;
     if (response.status === 401) {
-      await response.body?.cancel().catch(() => undefined);
+      cancelBody(response.body);
       return { type: "invalid-key" };
     }
     if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
+      cancelBody(response.body);
       return unavailable;
     }
-    const text = await readCapped(response, options.maxBytes ?? MAX_USAGE_BYTES);
+    const text = await readCapped(response, normalizeMaxBytes(options.maxBytes), controller.signal);
     if (text === null) return unavailable;
     let parsed: unknown;
     try {
