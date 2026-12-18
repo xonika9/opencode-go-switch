@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { Contract } from "../src/rpc.ts";
-import { readOptions } from "../src/server.ts";
-import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION } from "../src/status.ts";
+import { Contract } from "../src/rpc.js";
+import { readOptions } from "../src/server.js";
+import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION } from "../src/status.js";
 
 const KEY_NINE = "fake-key-cooper9-9f8e7d";
 const KEY_NINETY_FIVE = "fake-key-cooper95-1a2b3c";
@@ -226,7 +226,7 @@ async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<voi
 }
 
 async function loadServer() {
-  const module = await import("../src/server.ts");
+  const module = await import("../src/server.js");
   return module.default;
 }
 
@@ -936,7 +936,7 @@ describe("TUI plugin", () => {
       ui: { toast: { show: (options: { title?: string; message: string; variant?: string }) => toasts.push(options) } },
     };
 
-    const plugin = (await import("../src/tui.ts")).default;
+    const plugin = (await import("../src/tui.js")).default;
     const cleanup = await plugin.setup(context as never);
 
     expect(subscribed).toBe("switched");
@@ -964,7 +964,7 @@ describe("TUI plugin", () => {
       ui: { toast: { show: () => undefined } },
     };
 
-    const plugin = (await import("../src/tui.ts")).default;
+    const plugin = (await import("../src/tui.js")).default;
     const cleanup = await plugin.setup(context as never);
     expect(cleanup).toBeUndefined();
   });
@@ -998,7 +998,7 @@ describe("TUI plugin", () => {
       },
     };
 
-    const plugin = (await import("../src/tui.ts")).default;
+    const plugin = (await import("../src/tui.js")).default;
     const cleanup = await plugin.setup(context as never);
 
     expect(() => emitted?.({ data: { label: "cooper95", reason: "cooper9 monthly limit" } })).not.toThrow();

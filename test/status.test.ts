@@ -7,11 +7,11 @@ import {
   formatStatus,
   formatUnknownLabel,
   formatWhen,
-} from "../src/status.ts";
-import type { LastSwitch, StatusInput } from "../src/status.ts";
-import { createAccount } from "../src/types.ts";
-import type { Account, Usage } from "../src/types.ts";
-import { DAY, HOUR, MINUTE, T0, usage, win } from "./support.ts";
+} from "../src/status.js";
+import type { LastSwitch, StatusInput } from "../src/status.js";
+import { createAccount } from "../src/types.js";
+import type { Account, Usage } from "../src/types.js";
+import { DAY, HOUR, MINUTE, T0, usage, win } from "./support.js";
 
 function account(id: string, label: string, value: Usage | null = null): Account {
   const created = createAccount({ id, label, disabled: false });

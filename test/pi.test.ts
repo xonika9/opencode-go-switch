@@ -6,11 +6,11 @@ import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { Api, ApiKeyCredential, AuthPrompt, Model, Provider } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ToolAnnotations } from "@earendil-works/pi-coding-agent";
-import { createSwitchingFetch } from "../src/fetch.ts";
-import { createPiAccounts } from "../src/pi-accounts.ts";
-import goSwitch from "../src/pi.ts";
-import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION } from "../src/status.ts";
-import { createHarness } from "./support.ts";
+import { createSwitchingFetch } from "../src/fetch.js";
+import { createPiAccounts } from "../src/pi-accounts.js";
+import goSwitch from "../src/pi.js";
+import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION } from "../src/status.js";
+import { createHarness } from "./support.js";
 
 /*
  * The registry, the provider, and the protocol adapters are Pi's own; only the extension host around

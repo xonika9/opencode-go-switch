@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { candidates, causeOf, classify, exhaustedWindow, pickNext, usableAsCurrent } from "../src/select.ts";
-import { createAccount } from "../src/types.ts";
-import type { Account, Usage } from "../src/types.ts";
-import { DAY, HOUR, T0, usage, win } from "./support.ts";
+import { candidates, causeOf, classify, exhaustedWindow, pickNext, usableAsCurrent } from "../src/select.js";
+import { createAccount } from "../src/types.js";
+import type { Account, Usage } from "../src/types.js";
+import { DAY, HOUR, T0, usage, win } from "./support.js";
 
 function account(id: string, label: string, value: Usage | null = null): Account {
   const created = createAccount({ id, label, disabled: false });

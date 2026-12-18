@@ -1,7 +1,7 @@
-import { createSwitcher } from "../src/switcher.ts";
-import type { Switcher, SwitcherOptions } from "../src/switcher.ts";
-import type { AccountInfo, Usage, UsageWindow } from "../src/types.ts";
-import type { CredentialMetadata, UsageCredential, UsageResult } from "../src/usage.ts";
+import { createSwitcher } from "../src/switcher.js";
+import type { Switcher, SwitcherOptions } from "../src/switcher.js";
+import type { AccountInfo, Usage, UsageWindow } from "../src/types.js";
+import type { CredentialMetadata, UsageCredential, UsageResult } from "../src/usage.js";
 
 export const T0 = Date.parse("2026-11-18T12:00:00.000Z");
 export const MINUTE = 60_000;

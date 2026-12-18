@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { createSwitchingFetch } from "../src/fetch.ts";
-import type { HttpRequestInput, HttpResponseInput, Switcher } from "../src/switcher.ts";
+import { createSwitchingFetch } from "../src/fetch.js";
+import type { HttpRequestInput, HttpResponseInput, Switcher } from "../src/switcher.js";
 
 function fakeSwitcher(handlers: {
   onRequest?: (input: HttpRequestInput) => Promise<void>;

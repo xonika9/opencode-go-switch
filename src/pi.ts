@@ -11,13 +11,13 @@ import {
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_USAGE_TIMEOUT_MS,
   VERSION,
-} from "./defaults.ts";
-import { createSwitchingFetch } from "./fetch.ts";
-import { createPiAccounts, PROVIDER_ID, withNamedLogin } from "./pi-accounts.ts";
-import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION } from "./status.ts";
-import { createSwitcher } from "./switcher.ts";
-import type { Switcher } from "./switcher.ts";
-import { DEFAULT_USAGE_URL, fetchUsage } from "./usage.ts";
+} from "./defaults.js";
+import { createSwitchingFetch } from "./fetch.js";
+import { createPiAccounts, PROVIDER_ID, withNamedLogin } from "./pi-accounts.js";
+import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION } from "./status.js";
+import { createSwitcher } from "./switcher.js";
+import type { Switcher } from "./switcher.js";
+import { DEFAULT_USAGE_URL, fetchUsage } from "./usage.js";
 
 /** Marks the wrapped provider with the shared owner record behind it, across separately loaded copies of this module. */
 const OWNER = Symbol.for("opencode-go-switch.pi.owner");

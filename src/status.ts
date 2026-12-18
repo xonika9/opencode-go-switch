@@ -1,6 +1,6 @@
-import { classify, isUsable, monthlyReset, WINDOWS } from "./select.ts";
-import type { Block, Classification } from "./select.ts";
-import type { Account } from "./types.ts";
+import { classify, isUsable, monthlyReset, WINDOWS } from "./select.js";
+import type { Block, Classification } from "./select.js";
+import type { Account } from "./types.js";
 
 /** Description shared by the OpenCode and Pi `go_accounts` tools. */
 export const GO_ACCOUNTS_TOOL_DESCRIPTION =

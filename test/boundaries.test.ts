@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, extname, resolve } from "node:path";
 import ts from "typescript";
-import { VERSION } from "../src/defaults.ts";
+import { VERSION } from "../src/defaults.js";
 
 const ROOT_DIR = resolve(import.meta.dir, "..");
 const SRC_DIR = resolve(ROOT_DIR, "src");
@@ -220,30 +220,41 @@ describe("package metadata and build artifacts", () => {
     expect(VERSION).toBe(pkg.version);
   });
 
-  test("Pi peer dependencies are marked optional in peerDependenciesMeta", () => {
+  test("host peer dependencies are marked optional in peerDependenciesMeta", () => {
     const pkg = readPackageJson();
     const meta = pkg.peerDependenciesMeta ?? {};
     expect(meta["@earendil-works/pi-ai"]?.optional).toBe(true);
     expect(meta["@earendil-works/pi-coding-agent"]?.optional).toBe(true);
     expect(meta["typebox"]?.optional).toBe(true);
+    expect(meta["@opencode/plugin"]?.optional).toBe(true);
+    expect(meta["effect"]?.optional).toBe(true);
   });
 
   test("every package.json#exports and pi.extensions entry resolves to a built file when dist/ exists", () => {
     const pkg = readPackageJson();
-    const exportTargets = collectExportTargets(pkg.exports ?? {});
+    const exportsMap = pkg.exports ?? {};
+    const codeExportTargets: string[] = [];
+    for (const [subpath, value] of Object.entries(exportsMap)) {
+      if (subpath === "./package.json") {
+        expect(value).toBe("./package.json");
+        expect(existsSync(resolve(ROOT_DIR, value as string))).toBe(true);
+        continue;
+      }
+      collectExportTargets(value, codeExportTargets);
+    }
     const piExtensions = pkg.pi?.extensions ?? [];
 
-    expect(exportTargets.length).toBeGreaterThan(0);
+    expect(codeExportTargets.length).toBeGreaterThan(0);
     expect(piExtensions.length).toBeGreaterThan(0);
 
-    const allTargets = [...new Set([...exportTargets, ...piExtensions])];
-    for (const target of allTargets) {
+    const allBuiltTargets = [...new Set([...codeExportTargets, ...piExtensions])];
+    for (const target of allBuiltTargets) {
       expect(target.startsWith("./dist/")).toBe(true);
     }
 
     if (!existsSync(DIST_DIR)) return;
 
-    const missing = allTargets.filter((target) => !existsSync(resolve(ROOT_DIR, target)));
+    const missing = allBuiltTargets.filter((target) => !existsSync(resolve(ROOT_DIR, target)));
     expect(missing).toEqual([]);
   });
 });

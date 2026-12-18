@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { createSwitchingFetch } from "../src/fetch.ts";
-import { createSwitcher } from "../src/switcher.ts";
-import type { RetryInput, SwitcherOptions } from "../src/switcher.ts";
-import type { UsageResult } from "../src/usage.ts";
-import { createHarness, DAY, jsonRequest, keyOf, MINUTE, T0, usage, win } from "./support.ts";
-import type { FakeAccount, Notification } from "./support.ts";
+import { createSwitchingFetch } from "../src/fetch.js";
+import { createSwitcher } from "../src/switcher.js";
+import type { RetryInput, SwitcherOptions } from "../src/switcher.js";
+import type { UsageResult } from "../src/usage.js";
+import { createHarness, DAY, jsonRequest, keyOf, MINUTE, T0, usage, win } from "./support.js";
+import type { FakeAccount, Notification } from "./support.js";
 
 const provider = { providerID: "opencode-go" };
 

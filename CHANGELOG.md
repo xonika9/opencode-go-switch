@@ -15,12 +15,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Exhausted-window selection now prefers the broader window (`monthly` > `weekly` > `rolling`) when two exhausted windows share a reset time, and account tie-breaking by `id` is pinned to the `"en"` locale for deterministic ordering.
+- Usage fetch now rejects userinfo URLs, non-string `server`/`orgID` metadata, invalid UTF-8 payloads, and non-positive `maxBytes`, clamps extreme timeouts, and bounds hanging body cancellation or stalled streams within `timeoutMs`.
 - Usage window `resetsAt` values that are zero, negative, outside the valid `Date` range, or non-ISO strings now degrade to an unknown reset time instead of crashing status formatting or clearing a rate-limited window early.
 - `Retry-After` parsing now enforces RFC 9110 `delay-seconds` and HTTP-date syntax, ignores zero/negative/past values, and caps extreme waits within a valid `Date` range.
 - `go_accounts` status formatting now handles invalid or out-of-range timestamps without throwing, caps sub-100% window percentages at `99.9%`, reports past monthly reset timestamps as `monthly reset unknown`, shows exact ISO time with hours and minutes for sub-24h exhausted resets, and labels windows that are rate-limited below 100% with `(limited)`.
 - OpenCode plugin options now guard against missing options objects, reject `0` for `fallbackCooldownMs`, and cap `pollIntervalMs`, `usageTimeoutMs`, and `fallbackCooldownMs` at `2147483647` ms so invalid or overflowing timer values fall back to defaults.
 - OpenCode connection loading now swaps the connection map atomically after parsing, handles missing or non-string labels, and treats `status: null` as enabled instead of disabled, preserving prior connections if a reload fails.
 - The OpenCode TUI plugin now catches errors from RPC subscription and toast rendering so an unavailable RPC contract or failing toast degrades to a no-op.
+- Pi session ownership is now ref-counted across nested and restarted sessions, isolates provider unregistration failures during shutdown, and persists `opencode-go-switch.json` atomically with `0600` file permissions.
 - Pi account slot management now prunes excess empty login slots after `/logout`, avoids overwriting or unregistering pre-existing foreign providers, skips unconfigured providers and preserves known labels when `getProviderAuth` throws, loads slot auth in parallel, honors `AbortSignal` during `/login`, and treats empty or whitespace-only stored keys as unconfigured.
 - Background usage polls no longer overwrite fresher exhaustion, cooldown, or invalid-key state learned from a `429`/`402`/`401` response while the poll was in flight.
 - A transient failure loading accounts during startup now retries full initialization on the next call (restoring the persisted current account instead of caching an empty startup state), and healthy startup no longer loads accounts twice back to back.
@@ -44,6 +47,10 @@ All notable changes to this project are documented in this file. The format is b
 - Pi `/login` now rejects an account name that equals or contains the API key, without echoing the key, so pasting a key into the name prompt cannot persist or display it.
 - Whitespace-only API keys and keys containing ASCII control characters are now marked invalid and fail over to the next usable account instead of failing header construction.
 - Account labels now strip ANSI escape sequences and control characters and collapse newlines/tabs into single-line text in status output and switch notifications.
+- Usage reads and limit retries now honor request `AbortSignal` cancellation and terminal `stop()` cleanup, and internal timers call `.unref()` so idle processes can exit cleanly.
+- Non-limit responses and aborted or failing transport fetches now release buffered request-template bodies promptly without waiting for garbage collection.
+- Built `.d.ts` declaration files now use `.js` relative specifiers instead of `.ts`, fixing downstream TypeScript `moduleResolution: "nodenext"` and `"node16"` consumers, and `Options` is exported from `opencode-go-switch/server`.
+- Marked `@opencode/plugin` and `effect` as optional peer dependencies for Pi-only installs and exposed `./package.json` in package `exports`.
 
 ## 26.11.2201 - 2026-11-22
 

@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui";
-import { Contract } from "./rpc.ts";
-import { formatSwitchNotice } from "./status.ts";
+import { Contract } from "./rpc.js";
+import { formatSwitchNotice } from "./status.js";
 
 export default Plugin.define({
   id: "opencode-go-switch-tui",
