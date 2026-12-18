@@ -22,8 +22,9 @@ export interface ExhaustedWindow {
 const infinity = (value: number | null): number => value ?? Number.POSITIVE_INFINITY;
 
 /**
- * The exhausted window that keeps an account out the longest, or null when every window has headroom.
- * A window without a usable reset time counts as exhausted indefinitely.
+ * The exhausted window that keeps an account out the longest (preferring broader windows on ties),
+ * or null when every window has headroom. A window without a usable reset time counts as exhausted
+ * indefinitely.
  */
 export function exhaustedWindow(usage: Usage, now: number): ExhaustedWindow | null {
   let found: ExhaustedWindow | null = null;
@@ -31,7 +32,7 @@ export function exhaustedWindow(usage: Usage, now: number): ExhaustedWindow | nu
     const window = usage[spec.key];
     if (!window.limited) continue;
     if (window.resetsAt !== null && now >= window.resetsAt) continue;
-    if (found === null || infinity(window.resetsAt) > infinity(found.until)) {
+    if (found === null || infinity(window.resetsAt) >= infinity(found.until)) {
       found = { window: spec.key, label: spec.label, until: window.resetsAt };
     }
   }
@@ -154,7 +155,7 @@ function compare(a: Ranked, b: Ranked): number {
   if (aReset !== bReset) return aReset - bReset;
   const byLabel = a.account.label.localeCompare(b.account.label, "en");
   if (byLabel !== 0) return byLabel;
-  return a.account.id.localeCompare(b.account.id);
+  return a.account.id.localeCompare(b.account.id, "en");
 }
 
 /**

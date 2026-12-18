@@ -34,6 +34,19 @@ describe("ordering", () => {
     expect(candidates([beta, alpha, sameLabel], T0).map((entry) => entry.id)).toEqual(["id-0", "id-a", "id-b"]);
   });
 
+  test("equal monthly resets and labels break ties by en-locale id order across mixed-case ASCII ids", () => {
+    const reset = T0 + DAY;
+    const upperB = account("id-B", "shared", usage({ monthly: win(10, reset) }));
+    const upperA = account("id-A", "shared", usage({ monthly: win(10, reset) }));
+    const lowerA = account("id-a", "shared", usage({ monthly: win(10, reset) }));
+    const digit0 = account("id-0", "shared", usage({ monthly: win(10, reset) }));
+
+    const ordered = candidates([upperB, upperA, lowerA, digit0], T0);
+    expect(ordered.map((entry) => entry.id)).toEqual(["id-0", "id-a", "id-A", "id-B"]);
+    expect(pickNext([upperB, upperA, lowerA], T0)?.id).toBe("id-a");
+    expect(pickNext([upperB, upperA, lowerA], T0, new Set(["id-a"]))?.id).toBe("id-A");
+  });
+
   test("excluded accounts are skipped", () => {
     const a = account("a", "cooper9", usage({ monthly: win(10, T0 + DAY) }));
     const b = account("b", "cooper95", usage({ monthly: win(10, T0 + 2 * DAY) }));
@@ -120,6 +133,31 @@ describe("classification", () => {
 
     expect(classify(subject, T0)).toEqual({ kind: "exhausted", label: "monthly", until: T0 + 5 * DAY });
     expect(candidates([subject], T0 + 5 * DAY - 1)).toEqual([]);
+  });
+
+  test("tied exhausted windows prefer the broader window", () => {
+    const bothNull = account(
+      "a",
+      "both-null",
+      usage({
+        rolling: { percent: 100, limited: true, resetsAt: null },
+        monthly: { percent: 100, limited: true, resetsAt: null },
+      }),
+    );
+    const sameReset = account(
+      "b",
+      "same-reset",
+      usage({
+        weekly: win(100, T0 + 3 * DAY),
+        monthly: win(100, T0 + 3 * DAY),
+      }),
+    );
+    const eligible = account("c", "eligible", usage({ monthly: win(20, T0 + 5 * DAY) }));
+
+    expect(classify(bothNull, T0)).toEqual({ kind: "exhausted", label: "monthly", until: null });
+    expect(classify(sameReset, T0)).toEqual({ kind: "exhausted", label: "monthly", until: T0 + 3 * DAY });
+    expect(candidates([bothNull, sameReset, eligible], T0).map((entry) => entry.id)).toEqual(["c"]);
+    expect(pickNext([bothNull, sameReset, eligible], T0)?.id).toBe("c");
   });
 
   test("a cooldown and an exhausted Go window report different block kinds", () => {
