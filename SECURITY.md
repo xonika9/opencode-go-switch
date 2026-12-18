@@ -18,7 +18,7 @@ Never paste an API key or a key fragment into a report, a log excerpt, or a scre
 
 Reports about this repository's code are in scope, especially:
 
-- **Key handling.** Keys are read from the host's credential store (OpenCode's, or Pi's `auth.json`) into memory, put on provider requests, and sent to the usage endpoint. They must never be written to plugin storage, logs, notifications, tool output, errors, or tests.
+- **Key handling.** Keys are read from the host's credential store (OpenCode's, or Pi's `auth.json` and `OPENCODE_API_KEY` when no Pi login is stored) into memory, put on provider requests, and sent to the usage endpoint. They must never be written to plugin storage, Pi's `opencode-go-switch.json` state file, logs, notifications, tool output, errors, or tests (Pi stores only the account name in `OPENCODE_GO_LABEL` alongside the key in `auth.json`, and only the current account id in `opencode-go-switch.json`).
 - **Usage endpoint requests.** The plugin must contact only the configured `https` usage endpoint, or the https origin named in the credential's `server` metadata. Redirects must not be followed, and the body must stay capped.
 - **Selection and switching.** A bug that uses the wrong account for a request, or that leaks one account's key or usage into another account's state, is in scope.
 

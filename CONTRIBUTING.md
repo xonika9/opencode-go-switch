@@ -26,7 +26,7 @@ bun run build
 - `src/rpc.ts` and `src/tui.ts` own the switch notification.
 - `src/pi.ts` is the Pi extension: provider wrapping, the command, the tool, and the remembered account. `src/pi-accounts.ts` owns where Pi keeps the accounts, and `src/fetch.ts` runs a request through the switcher for a host without request hooks.
 
-Change behavior in its module, not in a caller, and do not duplicate the selection rule or the usage parser.
+Change behavior in its module, not in a caller, and do not duplicate the selection rule or the usage parser. Modules shared by OpenCode and Pi must not import either host's packages (`@opencode/plugin`, `effect`, `@earendil-works/pi-ai`, `@earendil-works/pi-coding-agent`, or `typebox`): an installation for one host does not contain the other's.
 
 ## Tests
 
@@ -35,6 +35,7 @@ Change behavior in its module, not in a caller, and do not duplicate the selecti
 - A change to when the plugin switches needs a test that shows the current account was, or was not, still a valid choice.
 - Keep the usage parser tolerant: unknown fields are fine, and a malformed or partial response becomes unknown usage instead of a failed request.
 - Run `bun test` while iterating and `bun run check` before opening a pull request.
+- When changing entry points, package exports, or host imports, also run `bun run build` and verify the built package exports (`opencode-go-switch`, `opencode-go-switch/server`, `opencode-go-switch/rpc`, `opencode-go-switch/tui`, and `opencode-go-switch/pi`) load cleanly, as in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ## Pull requests
 
@@ -48,6 +49,8 @@ Keep each pull request focused on one outcome, and include:
 
 Before you open it:
 
+- keep shared modules free of host-specific package imports (an installation for one host does not contain the other's);
+- run `bun run check`, plus `bun run build` and the built-export smoke check from [`.github/workflows/ci.yml`](.github/workflows/ci.yml) when touching entry points, exports, or imports;
 - update `CHANGELOG.md` under `Unreleased` for every user-visible change;
 - update `README.md` when installation, options, the `go_accounts` tool, or limitations change;
 - confirm the diff contains no keys, key fragments, or personal paths.
