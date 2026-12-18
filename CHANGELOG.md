@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Fixed
+
+- `go_accounts` status formatting now handles invalid or out-of-range timestamps without throwing, caps sub-100% window percentages at `99.9%`, reports past monthly reset timestamps as `monthly reset unknown`, shows exact ISO time with hours and minutes for sub-24h exhausted resets, and labels windows that are rate-limited below 100% with `(limited)`.
+
 ## 26.11.2201 - 2026-11-22
 
 ### Added
