@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+## 26.12.1801 - 2026-12-18
+
 ### Added
 
 - Tab-completion of connected account labels (with their current state) for `/go-accounts` in Pi.
