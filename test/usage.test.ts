@@ -162,6 +162,27 @@ describe("parseUsage", () => {
           monthly: { status: "ok" },
         },
       },
+      {
+        usage: {
+          rolling: { status: "ok", percent: Number.POSITIVE_INFINITY },
+          weekly: { status: "ok", percent: 1 },
+          monthly: { status: "ok", percent: 1 },
+        },
+      },
+      {
+        usage: {
+          rolling: { status: "ok", percent: Number.NEGATIVE_INFINITY },
+          weekly: { status: "ok", percent: 1 },
+          monthly: { status: "ok", percent: 1 },
+        },
+      },
+      {
+        usage: {
+          rolling: { status: "ok", percent: Number.NaN },
+          weekly: { status: "ok", percent: 1 },
+          monthly: { status: "ok", percent: 1 },
+        },
+      },
     ];
     for (const payload of bad) expect(parseUsage(payload)).toBeNull();
   });
@@ -204,6 +225,36 @@ describe("fetchUsage", () => {
     if (call === undefined) throw new Error("unreachable");
     expect(call.url).toBe("https://go.example.com/zen/go/v1/usage");
     expect(headersOf(call.init)["x-opencode-org-id"]).toBe("org-42");
+  });
+
+  test("preserves IPv6 hosts and custom ports from metadata.server", async () => {
+    const fake = recorder(okBody);
+    const ipv6 = await fetchUsage(
+      { key: KEY, metadata: { server: "https://[::1]:8443/prefix/path" } },
+      options(fake.fetch),
+    );
+    const withPort = await fetchUsage(
+      { key: KEY, metadata: { server: "https://go.example.com:9443/other" } },
+      options(fake.fetch),
+    );
+    expect(ipv6.type).toBe("usage");
+    expect(withPort.type).toBe("usage");
+    expect(fake.calls.map((call) => call.url)).toEqual([
+      "https://[::1]:8443/zen/go/v1/usage",
+      "https://go.example.com:9443/zen/go/v1/usage",
+    ]);
+  });
+
+  test("ignores a non-string orgID in credential metadata", async () => {
+    const fake = recorder(okBody);
+    for (const orgID of [42, null, { id: "org-1" }, ["org-1"]]) {
+      const result = await fetchUsage({ key: KEY, metadata: { orgID } }, options(fake.fetch));
+      expect(result.type).toBe("usage");
+    }
+    expect(fake.calls).toHaveLength(4);
+    for (const call of fake.calls) {
+      expect(headersOf(call.init)["x-opencode-org-id"]).toBeUndefined();
+    }
   });
 
   test("a plain http server or usage URL is unknown, and the key never leaves", async () => {
@@ -298,6 +349,13 @@ describe("fetchUsage", () => {
       expect(fake.calls).toHaveLength(1);
       expect(headersOf(fake.calls[0]?.init)["x-opencode-org-id"]).toBeUndefined();
     }
+  });
+
+  test("an unparseable configured usage URL is unknown, and no request is sent", async () => {
+    const fake = recorder(okBody);
+    const result = await fetchUsage({ key: KEY }, options(fake.fetch, { url: "not a url" }));
+    expect(result.type).toBe("unavailable");
+    expect(fake.calls).toHaveLength(0);
   });
 
   test("a redirect response counts as unknown usage", async () => {
@@ -553,6 +611,100 @@ describe("fetchUsage", () => {
 
     const nanTimeout = await fetchUsage({ key: KEY }, options(delayed, { timeoutMs: Number.NaN }));
     expect(nanTimeout.type).toBe("usage");
+  });
+
+  test("a lying-small Content-Length cannot bypass the streaming body cap", async () => {
+    const body = new TextEncoder().encode(JSON.stringify(validPayload).padEnd(300, " "));
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(body.slice(0, 60));
+        controller.enqueue(body.slice(60, 120));
+        controller.enqueue(body.slice(120));
+        controller.close();
+      },
+    });
+    const response = new Response(stream, {
+      status: 200,
+      headers: { "content-length": "10" },
+    });
+    const result = await fetchUsage({ key: KEY }, options(async () => response, { maxBytes: 100 }));
+    expect(result.type).toBe("unavailable");
+  });
+
+  test("accepts a body of exact maxBytes and rejects maxBytes + 1", async () => {
+    const text = JSON.stringify(validPayload);
+    const exactBytes = new TextEncoder().encode(text).byteLength;
+
+    const exact = await fetchUsage(
+      { key: KEY },
+      options(async () => new Response(text, { status: 200 }), { maxBytes: exactBytes }),
+    );
+    expect(exact.type).toBe("usage");
+
+    const oneOver = await fetchUsage(
+      { key: KEY },
+      options(async () => new Response(`${text} `, { status: 200 }), { maxBytes: exactBytes }),
+    );
+    expect(oneOver.type).toBe("unavailable");
+  });
+
+  test("decodes multi-byte UTF-8 characters split across stream chunks", async () => {
+    const text = JSON.stringify({ ...validPayload, note: "тест 🚀 日本語" });
+    const bytes = new TextEncoder().encode(text);
+    const emojiOffset = bytes.indexOf(0xf0);
+    expect(emojiOffset).toBeGreaterThan(0);
+    // Split directly inside the 4-byte UTF-8 sequence for 🚀.
+    const first = bytes.slice(0, emojiOffset + 2);
+    const second = bytes.slice(emojiOffset + 2);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(first);
+        controller.enqueue(second);
+        controller.close();
+      },
+    });
+    const result = await fetchUsage({ key: KEY }, options(async () => new Response(stream, { status: 200 })));
+    expect(result.type).toBe("usage");
+  });
+
+  test("a 204 response with a null body is unavailable", async () => {
+    const result = await fetchUsage({ key: KEY }, options(async () => new Response(null, { status: 204 })));
+    expect(result.type).toBe("unavailable");
+  });
+
+  test("a mid-stream read error returns unavailable", async () => {
+    const firstChunk = new TextEncoder().encode('{"usage":');
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent === 0) {
+          sent += 1;
+          controller.enqueue(firstChunk);
+          return;
+        }
+        controller.error(new Error("connection reset"));
+      },
+    });
+    const result = await fetchUsage({ key: KEY }, options(async () => new Response(stream, { status: 200 })));
+    expect(result.type).toBe("unavailable");
+  });
+
+  test("a body that stalls after 200 headers times out as unavailable", async () => {
+    const stalled: FetchLike = async (_url, init) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"usage":'));
+          init?.signal?.addEventListener("abort", () => {
+            controller.error(new DOMException("aborted", "AbortError"));
+          });
+        },
+      });
+      return new Response(stream, { status: 200 });
+    };
+    const started = Date.now();
+    const result = await fetchUsage({ key: KEY }, options(stalled, { timeoutMs: 25 }));
+    expect(result.type).toBe("unavailable");
+    expect(Date.now() - started).toBeLessThan(1_000);
   });
 
   test("a request that never answers times out as unavailable", async () => {

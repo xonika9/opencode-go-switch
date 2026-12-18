@@ -88,6 +88,7 @@ export interface HarnessOptions {
   readonly resolveThrows?: boolean | string;
   readonly saveCurrentThrows?: boolean | string;
   readonly loadAccountsFails?: boolean;
+  readonly loadAccountsThrows?: boolean;
   readonly loadAccounts?: (fallback: () => readonly AccountInfo[]) => Promise<readonly AccountInfo[]>;
   readonly resolveKey?: (
     accountID: string,
@@ -121,7 +122,9 @@ export interface Harness {
   removeAccount(accountID: string): void;
   setUnresolvable(accountID: string, value: boolean): void;
   setResolveThrowsFor(accountID: string, value: boolean): void;
-  setKey(accountID: string, key: string, metadata?: CredentialMetadata): void;
+  setDisabled(accountID: string, disabled: boolean): void;
+  setKey(accountID: string, key: string | undefined, metadata?: CredentialMetadata): void;
+  setLoadAccountsThrows(throws: boolean): void;
 }
 
 export function createHarness(input: HarnessOptions): Harness {
@@ -146,6 +149,7 @@ export function createHarness(input: HarnessOptions): Harness {
   const readSignals: Array<{ readonly accountID: string; readonly signal: AbortSignal | undefined }> = [];
   let stored: string | undefined = input.stored;
   let now = T0;
+  let loadAccountsThrows = input.loadAccountsThrows === true;
 
   const failure = (flag: boolean | string | undefined, fallback: string): string | null =>
     flag === undefined || flag === false ? null : typeof flag === "string" ? flag : fallback;
@@ -176,7 +180,7 @@ export function createHarness(input: HarnessOptions): Harness {
       if ((input.loadAccountsDelayMs ?? 0) > 0) {
         await new Promise((resolve) => setTimeout(resolve, input.loadAccountsDelayMs));
       }
-      if (loadAccountsFails) throw new Error("account store unavailable");
+      if (loadAccountsFails || loadAccountsThrows) throw new Error("account store unavailable");
       if (input.loadAccounts !== undefined) return await input.loadAccounts(defaultAccounts);
       return defaultAccounts();
     },
@@ -279,6 +283,10 @@ export function createHarness(input: HarnessOptions): Harness {
       );
     },
     setKey: (accountID, key, metadata) => {
+      if (key === undefined) {
+        credentials.delete(accountID);
+        return;
+      }
       const account = accounts.find((entry) => entry.id === accountID);
       if (account !== undefined) {
         account.key = key;
@@ -300,6 +308,13 @@ export function createHarness(input: HarnessOptions): Harness {
     setResolveThrowsFor: (accountID, value) => {
       if (value) resolveThrowsFor.add(accountID);
       else resolveThrowsFor.delete(accountID);
+    },
+    setDisabled: (accountID, disabled) => {
+      const account = accounts.find((entry) => entry.id === accountID);
+      if (account !== undefined) account.disabled = disabled;
+    },
+    setLoadAccountsThrows: (throws) => {
+      loadAccountsThrows = throws;
     },
   };
 }

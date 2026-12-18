@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { candidates, classify, pickNext, usableAsCurrent } from "../src/select.ts";
+import { candidates, causeOf, classify, exhaustedWindow, pickNext, usableAsCurrent } from "../src/select.ts";
 import { createAccount } from "../src/types.ts";
 import type { Account, Usage } from "../src/types.ts";
 import { DAY, HOUR, T0, usage, win } from "./support.ts";
@@ -52,6 +52,19 @@ describe("ordering", () => {
     const b = account("b", "cooper95", usage({ monthly: win(10, T0 + 2 * DAY) }));
 
     expect(pickNext([a, b], T0, new Set(["a"]))?.label).toBe("cooper95");
+  });
+
+  test("an eligible account with monthly resetsAt === now ranks after future resets and before unknown usage", () => {
+    const atBoundary = account("a", "at-boundary", usage({ monthly: win(10, T0) }));
+    const future = account("b", "future", usage({ monthly: win(10, T0 + DAY) }));
+    const unknown = account("c", "unknown");
+
+    const ordered = candidates([atBoundary, unknown, future], T0);
+    expect(ordered.map((entry) => entry.label)).toEqual(["future", "at-boundary", "unknown"]);
+    const picked = pickNext([atBoundary, unknown, future], T0);
+    expect(picked?.label).toBe("future");
+    expect(picked?.label).not.toBe("at-boundary");
+    expect(picked?.label).not.toBe("unknown");
   });
 });
 
@@ -189,5 +202,61 @@ describe("classification", () => {
     expect(usableAsCurrent(known, T0)).toBe(true);
     expect(usableAsCurrent(unknown, T0)).toBe(true);
     expect(usableAsCurrent(exhausted, T0)).toBe(false);
+  });
+
+  test("multi-block precedence is disabled > invalid-key > exhausted > cooldown", () => {
+    const subject = createAccount({ id: "a", label: "cooper9", disabled: true });
+    subject.invalidKey = true;
+    subject.usage = usage({ weekly: win(100, T0 + DAY) });
+    subject.cooldownUntil = T0 + HOUR;
+    const backup = account("b", "cooper95", usage({ monthly: win(20, T0 + 5 * DAY) }));
+
+    expect(classify(subject, T0)).toEqual({ kind: "disabled" });
+    expect(pickNext([subject, backup], T0)?.label).toBe("cooper95");
+    expect(candidates([subject, backup], T0).map((entry) => entry.label)).toEqual(["cooper95"]);
+
+    subject.disabled = false;
+    expect(classify(subject, T0)).toEqual({ kind: "invalid-key" });
+    expect(pickNext([subject, backup], T0)?.label).toBe("cooper95");
+    expect(candidates([subject, backup], T0).map((entry) => entry.label)).toEqual(["cooper95"]);
+
+    subject.invalidKey = false;
+    expect(classify(subject, T0)).toEqual({ kind: "exhausted", label: "weekly", until: T0 + DAY });
+    expect(pickNext([subject, backup], T0)?.label).toBe("cooper95");
+    expect(candidates([subject, backup], T0).map((entry) => entry.label)).toEqual(["cooper95"]);
+
+    subject.usage = usage({ weekly: win(10, T0 + DAY), monthly: win(10, T0 + DAY) });
+    expect(classify(subject, T0)).toEqual({ kind: "cooldown", until: T0 + HOUR });
+    expect(pickNext([subject, backup], T0)?.label).toBe("cooper95");
+    expect(candidates([subject, backup], T0).map((entry) => entry.label)).toEqual(["cooper95"]);
+
+    subject.cooldownUntil = null;
+    expect(classify(subject, T0)).toEqual({ kind: "eligible" });
+    expect(pickNext([subject, backup], T0)?.label).toBe("cooper9");
+  });
+
+  test("exact resetsAt === now boundary ends exhaustion while resetsAt === now + 1 still blocks", () => {
+    const limited = account("a", "cooper9", usage({ rolling: win(100, T0) }));
+    const backup = account("b", "cooper95", usage({ monthly: win(50, T0 + 5 * DAY) }));
+
+    expect(exhaustedWindow(limited.usage!, T0 - 1)).toEqual({ window: "rolling", label: "5h", until: T0 });
+    expect(classify(limited, T0 - 1)).toEqual({ kind: "exhausted", label: "5h", until: T0 });
+    expect(candidates([limited, backup], T0 - 1).map((entry) => entry.label)).toEqual(["cooper95"]);
+
+    expect(exhaustedWindow(limited.usage!, T0)).toBeNull();
+    expect(classify(limited, T0)).toEqual({ kind: "eligible" });
+    expect(candidates([limited, backup], T0).map((entry) => entry.label)).toEqual(["cooper95", "cooper9"]);
+  });
+
+  test("causeOf formats every classification state", () => {
+    const subject = account("a", "cooper9");
+    expect(causeOf(subject, { kind: "eligible" })).toBe("cooper9 has headroom");
+    expect(causeOf(subject, { kind: "unknown" })).toBe("cooper9 usage unknown");
+    expect(causeOf(subject, { kind: "disabled" })).toBe("cooper9 disabled");
+    expect(causeOf(subject, { kind: "invalid-key" })).toBe("cooper9 invalid key");
+    expect(causeOf(subject, { kind: "exhausted", label: "weekly", until: T0 + DAY })).toBe(
+      "cooper9 weekly limit",
+    );
+    expect(causeOf(subject, { kind: "cooldown", until: T0 + HOUR })).toBe("cooper9 cooling down");
   });
 });
