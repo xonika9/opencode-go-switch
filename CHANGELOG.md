@@ -9,6 +9,9 @@ All notable changes to this project are documented in this file. The format is b
 - Usage window `resetsAt` values that are zero, negative, outside the valid `Date` range, or non-ISO strings now degrade to an unknown reset time instead of crashing status formatting or clearing a rate-limited window early.
 - `Retry-After` parsing now enforces RFC 9110 `delay-seconds` and HTTP-date syntax, ignores zero/negative/past values, and caps extreme waits within a valid `Date` range.
 - `go_accounts` status formatting now handles invalid or out-of-range timestamps without throwing, caps sub-100% window percentages at `99.9%`, reports past monthly reset timestamps as `monthly reset unknown`, shows exact ISO time with hours and minutes for sub-24h exhausted resets, and labels windows that are rate-limited below 100% with `(limited)`.
+- OpenCode plugin options now guard against missing options objects, reject `0` for `fallbackCooldownMs`, and cap `pollIntervalMs`, `usageTimeoutMs`, and `fallbackCooldownMs` at `2147483647` ms so invalid or overflowing timer values fall back to defaults.
+- OpenCode connection loading now swaps the connection map atomically after parsing, handles missing or non-string labels, and treats `status: null` as enabled instead of disabled, preserving prior connections if a reload fails.
+- The OpenCode TUI plugin now catches errors from RPC subscription and toast rendering so an unavailable RPC contract or failing toast degrades to a no-op.
 
 ## 26.11.2201 - 2026-11-22
 

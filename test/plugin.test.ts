@@ -70,6 +70,8 @@ interface FakeHost {
   readonly throwOnDispose?: string;
   /** Rejects the tool registration, failing setup after the hooks are registered. */
   readonly toolThrows?: boolean;
+  /** Custom connections supplier for testing malformed entries and reloads. */
+  readonly connections?: () => readonly unknown[];
 }
 
 function fakeContext(options: Record<string, unknown> = {}, host: FakeHost = {}): FakeContextResult {
@@ -107,7 +109,10 @@ function fakeContext(options: Record<string, unknown> = {}, host: FakeHost = {})
       scan: async () => ({ entries: [] }),
     },
     integration: {
-      get: async () => ({ location: {}, data: { id: "opencode-go", name: "OpenCode Go", methods: [], connections } }),
+      get: async () => ({
+        location: {},
+        data: { id: "opencode-go", name: "OpenCode Go", methods: [], connections: host.connections?.() ?? connections },
+      }),
       connection: {
         resolve: async (connection: { id?: string }) =>
           connection.id === "c9"
@@ -321,6 +326,108 @@ describe("server plugin wiring", () => {
     expect(kept.providerID).toBe("go-two");
   });
 
+  test("readOptions guards nullish input, rejects 0 fallbackCooldownMs, and caps timer bounds", () => {
+    const missing = readOptions(undefined);
+    expect(missing.pollIntervalMs).toBe(300_000);
+    expect(missing.usageTimeoutMs).toBe(5_000);
+    expect(missing.fallbackCooldownMs).toBe(900_000);
+    expect(missing.usageUrl).toBe("https://opencode.ai/zen/go/v1/usage");
+
+    const fromNull = readOptions(null);
+    expect(fromNull.pollIntervalMs).toBe(300_000);
+
+    const overflow = readOptions({
+      pollIntervalMs: 3e9,
+      usageTimeoutMs: Number.MAX_SAFE_INTEGER,
+      fallbackCooldownMs: Number.POSITIVE_INFINITY,
+    });
+    expect(overflow.pollIntervalMs).toBe(300_000);
+    expect(overflow.usageTimeoutMs).toBe(5_000);
+    expect(overflow.fallbackCooldownMs).toBe(900_000);
+
+    const zeroAndNaN = readOptions({
+      pollIntervalMs: Number.NaN,
+      usageTimeoutMs: Number.POSITIVE_INFINITY,
+      fallbackCooldownMs: 0,
+    });
+    expect(zeroAndNaN.pollIntervalMs).toBe(300_000);
+    expect(zeroAndNaN.usageTimeoutMs).toBe(5_000);
+    expect(zeroAndNaN.fallbackCooldownMs).toBe(900_000);
+
+    const maxValid = readOptions({
+      pollIntervalMs: 2_147_483_647,
+      usageTimeoutMs: 2_147_483_647,
+      fallbackCooldownMs: 2_147_483_647,
+    });
+    expect(maxValid.pollIntervalMs).toBe(2_147_483_647);
+    expect(maxValid.usageTimeoutMs).toBe(2_147_483_647);
+    expect(maxValid.fallbackCooldownMs).toBe(2_147_483_647);
+
+    const overMaxByOne = readOptions({
+      pollIntervalMs: 2_147_483_648,
+      usageTimeoutMs: 2_147_483_648,
+      fallbackCooldownMs: 2_147_483_648,
+    });
+    expect(overMaxByOne.pollIntervalMs).toBe(300_000);
+    expect(overMaxByOne.usageTimeoutMs).toBe(5_000);
+    expect(overMaxByOne.fallbackCooldownMs).toBe(900_000);
+  });
+
+  test("non-https usageUrl fails closed and sends zero network requests", async () => {
+    let calls = 0;
+    stubFetch(() => {
+      calls += 1;
+      return new Response(usagePayload, { status: 200 });
+    });
+    const fake = fakeContext({ usageUrl: "http://example.test/usage" });
+    const plugin = await loadServer();
+    const cleanup = await plugin.setup(fake.ctx as never);
+
+    const text = (await fake.tool().execute({}, {})).content ?? "";
+    expect(calls).toBe(0);
+    expect(text).toContain("cooper9");
+    expect(text).toContain("usage unknown");
+
+    await cleanup?.();
+  });
+
+  test("loadAccounts handles status: null and missing labels, and preserves prior connections on malformed reload", async () => {
+    stubFetch(() => new Response(usagePayload, { status: 200 }));
+    let getCalls = 0;
+    let currentConnections: readonly unknown[] = [
+      { type: "credential", id: "c9", method: "key", status: null },
+      { type: "credential", id: "c95", label: 42, method: "key", status: undefined },
+    ];
+    const fake = fakeContext(
+      { pollIntervalMs: 0 },
+      {
+        connections: () => {
+          getCalls += 1;
+          return currentConnections;
+        },
+      },
+    );
+    const plugin = await loadServer();
+    const cleanup = await plugin.setup(fake.ctx as never);
+
+    const initial = (await fake.tool().execute({}, {})).content ?? "";
+    expect(initial).toContain("c9 - eligible");
+    expect(initial).toContain("c95 - eligible");
+    expect(initial).not.toContain("disabled");
+
+    // Next reload returns a malformed entry that throws during iteration; prior connections must stay intact.
+    const callsBeforeReload = getCalls;
+    currentConnections = [null];
+    await fake.tool().execute({}, {});
+    expect(getCalls).toBeGreaterThan(callsBeforeReload);
+
+    const input = requestInput();
+    await fake.hooks[0]?.run(input);
+    expect(input.request.headers.get("authorization")).toBe(`Bearer ${KEY_NINE}`);
+
+    await cleanup?.();
+  });
+
   test("a failed RPC registration leaves the hooks and the tool working", async () => {
     stubFetch(() => new Response(usagePayload, { status: 200 }));
     const fake = fakeContext({}, { rpcThrows: true });
@@ -449,6 +556,60 @@ describe("TUI plugin", () => {
     expect(JSON.stringify(toasts)).not.toContain("fake-key");
 
     expect(typeof cleanup).toBe("function");
+    await cleanup?.();
+    expect(unsubscribed).toBe(true);
+  });
+
+  test("degrades to a no-op when rpc registration throws", async () => {
+    const context = {
+      options: {},
+      client: {
+        rpc: () => {
+          throw new Error("rpc unavailable");
+        },
+      },
+      ui: { toast: { show: () => undefined } },
+    };
+
+    const plugin = (await import("../src/tui.ts")).default;
+    const cleanup = await plugin.setup(context as never);
+    expect(cleanup).toBeUndefined();
+  });
+
+  test("survives a throwing toast.show without breaking the listener", async () => {
+    let emitted: ((event: { data: { label: string; reason: string } }) => void) | undefined;
+    let calls = 0;
+    let unsubscribed = false;
+
+    const context = {
+      options: {},
+      client: {
+        rpc: () => ({
+          events: {
+            on: (_name: string, handler: (event: { data: { label: string; reason: string } }) => void) => {
+              emitted = handler;
+              return () => {
+                unsubscribed = true;
+              };
+            },
+          },
+        }),
+      },
+      ui: {
+        toast: {
+          show: () => {
+            calls += 1;
+            throw new Error("toast exploded");
+          },
+        },
+      },
+    };
+
+    const plugin = (await import("../src/tui.ts")).default;
+    const cleanup = await plugin.setup(context as never);
+
+    expect(() => emitted?.({ data: { label: "cooper95", reason: "cooper9 monthly limit" } })).not.toThrow();
+    expect(calls).toBe(1);
     await cleanup?.();
     expect(unsubscribed).toBe(true);
   });

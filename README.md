@@ -114,14 +114,14 @@ Restart OpenCode after changing the configuration.
 
 ## Options
 
-All options are optional. Invalid values fall back to the default.
+All options are optional. Invalid or out-of-range values fall back to the default, except a non-empty `usageUrl` that is not `https` — that fails closed instead of falling back to `opencode.ai`, so a custom endpoint's key is never sent there.
 
 | Option | Default | Effect |
 | --- | --- | --- |
 | `pollIntervalMs` | `300000` (5 minutes) | How often every account's usage is refreshed in the background. Usage is also read at startup and after a limit. Set `0` to stop background polling; usage is then read on demand. |
 | `usageTimeoutMs` | `5000` | Timeout for one usage request. A timeout counts as unknown usage, not as an exhausted account. It also caps how long the first request after startup waits for the startup usage read. |
 | `fallbackCooldownMs` | `900000` (15 minutes) | How long an account is set aside after a limit when neither usage data nor `Retry-After` says when it recovers. |
-| `usageUrl` | `https://opencode.ai/zen/go/v1/usage` | Usage endpoint. Change it only if the endpoint moves. It must be `https`. |
+| `usageUrl` | `https://opencode.ai/zen/go/v1/usage` | Usage endpoint. Change it only if the endpoint moves. It must be `https`; a non-empty value that is not `https` (or does not parse) sends no request and leaves usage unknown instead of falling back to the default. |
 | `integrationID` | `opencode-go` | Integration whose key credentials are the accounts. |
 | `providerID` | `opencode-go` | Provider whose requests are switched between accounts. |
 
