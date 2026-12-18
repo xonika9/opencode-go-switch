@@ -1,7 +1,7 @@
 import { createSwitcher } from "../src/switcher.ts";
 import type { Switcher, SwitcherOptions } from "../src/switcher.ts";
-import type { Usage, UsageWindow } from "../src/types.ts";
-import type { UsageResult } from "../src/usage.ts";
+import type { AccountInfo, Usage, UsageWindow } from "../src/types.ts";
+import type { UsageCredential, UsageResult } from "../src/usage.ts";
 
 export const T0 = Date.parse("2026-11-18T12:00:00.000Z");
 export const MINUTE = 60_000;
@@ -77,6 +77,13 @@ export interface HarnessOptions {
   readonly usageDelayMs?: Readonly<Record<string, number>>;
   readonly unresolvable?: readonly string[];
   readonly resolveThrows?: boolean;
+  readonly loadAccountsFails?: boolean;
+  readonly loadAccounts?: (fallback: () => readonly AccountInfo[]) => Promise<readonly AccountInfo[]>;
+  readonly resolveKey?: (
+    accountID: string,
+    fallback: () => UsageCredential | undefined,
+  ) => Promise<UsageCredential | undefined>;
+  readonly readUsage?: (accountID: string, fallback: () => UsageResult) => Promise<UsageResult>;
   readonly notifyThrows?: boolean;
   readonly fetchThrows?: boolean;
   readonly respond?: (request: Request) => Response | Promise<Response>;
@@ -90,6 +97,8 @@ export interface Harness {
   readonly saved: string[];
   /** Account ids whose usage was read, in order. */
   readonly reads: string[];
+  loadCount(): number;
+  setLoadAccountsFails(fails: boolean): void;
   stored(): string | undefined;
   setUsage(accountID: string, result: UsageResult): void;
   setNow(value: number): void;
@@ -106,11 +115,20 @@ export function createHarness(input: HarnessOptions): Harness {
   const notifications: Notification[] = [];
   const saved: string[] = [];
   const reads: string[] = [];
+  let loadAccountsFails = input.loadAccountsFails === true;
+  let loads = 0;
   let stored: string | undefined = input.stored;
   let now = T0;
 
   const byKey = (key: string): FakeAccount | undefined =>
     accounts.find((account) => account.key === key);
+
+  const defaultAccounts = (): readonly AccountInfo[] =>
+    accounts.map((account) => ({
+      id: account.id,
+      label: account.label,
+      disabled: account.disabled === true,
+    }));
 
   const switcher = createSwitcher({
     now: () => now,
@@ -123,23 +141,30 @@ export function createHarness(input: HarnessOptions): Harness {
       connectHint: "Connect one in the test host.",
       ...input.options,
     },
-    loadAccounts: async () =>
-      accounts.map((account) => ({
-        id: account.id,
-        label: account.label,
-        disabled: account.disabled === true,
-      })),
+    loadAccounts: async () => {
+      loads += 1;
+      if (loadAccountsFails) throw new Error("account store unavailable");
+      if (input.loadAccounts !== undefined) return await input.loadAccounts(defaultAccounts);
+      return defaultAccounts();
+    },
     resolveKey: async (accountID) => {
       if (input.resolveThrows === true) throw new Error("credential store exploded");
-      if (input.unresolvable?.includes(accountID) === true) return undefined;
-      const key = keys.get(accountID);
-      return key === undefined ? undefined : { key };
+      const fallback = (): UsageCredential | undefined => {
+        if (input.unresolvable?.includes(accountID) === true) return undefined;
+        const key = keys.get(accountID);
+        return key === undefined ? undefined : { key };
+      };
+      if (input.resolveKey !== undefined) return await input.resolveKey(accountID, fallback);
+      return fallback();
     },
     readUsage: async (credential) => {
       if (input.usageThrows === true) throw new Error("usage endpoint exploded");
       const account = byKey(credential.key);
       if (account === undefined) return { type: "unavailable" };
       reads.push(account.id);
+      if (input.readUsage !== undefined) {
+        return await input.readUsage(account.id, () => usageResults.get(account.id) ?? { type: "unavailable" });
+      }
       if (input.usageStalls?.includes(account.id) === true) {
         return await new Promise<UsageResult>(() => undefined);
       }
@@ -181,6 +206,10 @@ export function createHarness(input: HarnessOptions): Harness {
     notifications,
     saved,
     reads,
+    loadCount: () => loads,
+    setLoadAccountsFails: (fails) => {
+      loadAccountsFails = fails;
+    },
     stored: () => stored,
     setUsage: (accountID, result) => usageResults.set(accountID, result),
     setNow: (value) => {

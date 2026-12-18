@@ -13,6 +13,10 @@ All notable changes to this project are documented in this file. The format is b
 - OpenCode connection loading now swaps the connection map atomically after parsing, handles missing or non-string labels, and treats `status: null` as enabled instead of disabled, preserving prior connections if a reload fails.
 - The OpenCode TUI plugin now catches errors from RPC subscription and toast rendering so an unavailable RPC contract or failing toast degrades to a no-op.
 - Pi account slot management now prunes excess empty login slots after `/logout`, avoids overwriting or unregistering pre-existing foreign providers, skips unconfigured providers and preserves known labels when `getProviderAuth` throws, loads slot auth in parallel, honors `AbortSignal` during `/login`, and treats empty or whitespace-only stored keys as unconfigured.
+- Background usage polls no longer overwrite fresher exhaustion, cooldown, or invalid-key state learned from a `429`/`402`/`401` response while the poll was in flight.
+- A transient failure loading accounts during startup now retries full initialization on the next call (restoring the persisted current account instead of caching an empty startup state), and healthy startup no longer loads accounts twice back to back.
+- Concurrent account syncs now ignore out-of-order snapshots and deduplicate accounts by ID.
+- Usage polls now bound account-list and credential-resolution waits with `usageTimeoutMs` so a stalled lookup cannot wedge future refreshes, skip disabled accounts, and wait for a stalled startup poll at most once per startup wave.
 
 ## 26.11.2201 - 2026-11-22
 
