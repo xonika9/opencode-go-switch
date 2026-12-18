@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file. The format is b
 
 - Usage window `resetsAt` values that are zero, negative, outside the valid `Date` range, or non-ISO strings now degrade to an unknown reset time instead of crashing status formatting or clearing a rate-limited window early.
 - `Retry-After` parsing now enforces RFC 9110 `delay-seconds` and HTTP-date syntax, ignores zero/negative/past values, and caps extreme waits within a valid `Date` range.
+- `go_accounts` status formatting now handles invalid or out-of-range timestamps without throwing, caps sub-100% window percentages at `99.9%`, reports past monthly reset timestamps as `monthly reset unknown`, shows exact ISO time with hours and minutes for sub-24h exhausted resets, and labels windows that are rate-limited below 100% with `(limited)`.
 
 ## 26.11.2201 - 2026-11-22
 

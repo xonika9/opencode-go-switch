@@ -21,20 +21,29 @@ export interface StatusInput {
   readonly now: number;
 }
 
-function isoDate(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function isoTimestamp(ms: number): string | null {
+  if (!Number.isFinite(ms)) return null;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString();
 }
 
-/** Rounds a positive span to whole minutes, hours, or days: `13m`, `5h`, `2d`. */
+/** Rounds a positive span to minutes, hours and minutes, or days: `13m`, `3h 30m`, `5h`, `2d`. */
 function span(delta: number): string {
   const minutes = Math.round(delta / 60_000);
   if (minutes < 60) return `${minutes}m`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.round(hours / 24)}d`;
+  if (minutes < 24 * 60) {
+    const hours = Math.floor(minutes / 60);
+    const rem = minutes % 60;
+    return rem === 0 ? `${hours}h` : `${hours}h ${rem}m`;
+  }
+  return `${Math.round(minutes / (24 * 60))}d`;
 }
 
-function relativeTime(until: number, now: number): string {
+function relativeTime(until: number, now: number): string | null {
+  if (!Number.isFinite(until) || !Number.isFinite(now)) return null;
   const delta = until - now;
   if (delta <= 0) return "now";
   if (Math.round(delta / 60_000) < 1) return "in <1m";
@@ -44,16 +53,23 @@ function relativeTime(until: number, now: number): string {
 /** `2026-12-01 (in 13d)`, or a plain fallback when the endpoint gave no reset time. */
 export function formatWhen(until: number | null, now: number): string {
   if (until === null) return "next poll";
-  return `${isoDate(until)} (${relativeTime(until, now)})`;
+  const iso = isoTimestamp(until);
+  if (iso === null) return "unknown";
+  const rel = relativeTime(until, now);
+  return rel === null ? iso.slice(0, 10) : `${iso.slice(0, 10)} (${rel})`;
 }
 
-/** A full instant, for blockers measured in minutes rather than days. */
+/** A full instant, for blockers measured in minutes or hours rather than days. */
 export function formatMoment(until: number, now: number): string {
-  return `${new Date(until).toISOString()} (${relativeTime(until, now)})`;
+  const iso = isoTimestamp(until);
+  if (iso === null) return "unknown";
+  const rel = relativeTime(until, now);
+  return rel === null ? iso : `${iso} (${rel})`;
 }
 
 /** How long ago something happened, for the last switch line. */
-function formatAgo(at: number, now: number): string {
+function formatAgo(at: number, now: number): string | null {
+  if (!Number.isFinite(at) || !Number.isFinite(now)) return null;
   const delta = now - at;
   if (delta < 60_000) return "just now";
   return `${span(delta)} ago`;
@@ -70,8 +86,13 @@ export function describeState(state: Classification, now: number): string {
       return "disabled";
     case "invalid-key":
       return "invalid key";
-    case "exhausted":
-      return `exhausted: ${state.label} until ${formatWhen(state.until, now)}`;
+    case "exhausted": {
+      const until =
+        state.until !== null && state.until - now < DAY_MS
+          ? formatMoment(state.until, now)
+          : formatWhen(state.until, now);
+      return `exhausted: ${state.label} until ${until}`;
+    }
     case "cooldown":
       return `cooling down until ${formatMoment(state.until, now)}`;
   }
@@ -97,6 +118,7 @@ export function formatAmbiguousLabel(wanted: string, labels: readonly string[]):
 /** One decimal only where whole numbers would hide that a window is nearly full. */
 function percentText(percent: number): string {
   const rounded = Math.round(percent * 10) / 10;
+  if (percent < 100 && rounded >= 100) return "99.9%";
   if (rounded >= 99 && rounded < 100) return `${rounded.toFixed(1)}%`;
   return `${Math.round(rounded)}%`;
 }
@@ -106,19 +128,27 @@ function usageLine(account: Account): string {
   if (usage === null) {
     return WINDOWS.map((spec) => `${spec.label} unknown`).join(" · ");
   }
-  return WINDOWS.map((spec) => `${spec.label} ${percentText(usage[spec.key].percent)}`).join(" · ");
+  return WINDOWS.map((spec) => {
+    const window = usage[spec.key];
+    const suffix = window.limited && window.percent < 100 ? " (limited)" : "";
+    return `${spec.label} ${percentText(window.percent)}${suffix}`;
+  }).join(" · ");
 }
 
 function resetLine(account: Account, now: number): string {
   const reset = monthlyReset(account);
-  if (reset === null) return "monthly reset unknown";
+  if (reset === null || reset <= now || isoTimestamp(reset) === null) return "monthly reset unknown";
   return `monthly resets ${formatWhen(reset, now)}`;
 }
 
 function lastSwitchLine(last: LastSwitch | null, now: number): string {
   if (last === null) return "last switch: none";
   const from = last.from ?? "none";
-  return `last switch: ${from} → ${last.to}, ${last.cause}, ${new Date(last.at).toISOString()} (${formatAgo(last.at, now)})`;
+  const iso = isoTimestamp(last.at);
+  if (iso === null) return `last switch: ${from} → ${last.to}, ${last.cause}, unknown`;
+  const ago = formatAgo(last.at, now);
+  const time = ago === null ? iso : `${iso} (${ago})`;
+  return `last switch: ${from} → ${last.to}, ${last.cause}, ${time}`;
 }
 
 /**
