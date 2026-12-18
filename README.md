@@ -32,7 +32,8 @@ The plugin only reacts to the provider response for the `opencode-go` provider (
 | --- | --- | --- |
 | `429` or `402` | A fresh read shows no window flagged as limited | Leaves the response alone: this limit did not come from a Go window. |
 | `429` or `402` | A fresh read confirms an exhausted window | Marks the account exhausted, switches, and retries with the next account. |
-| `429` or `402` | Usage cannot be read (timeout, network error, HTTP error, odd shape), or a window is still flagged as limited after its reset time | Sets the account aside until `Retry-After`, or `fallbackCooldownMs` when the header is missing, switches, and retries. A later successful usage read does not end that cooldown early. |
+| `429` or `402` | Fresh usage returns `401` | Marks the key invalid, switches, and retries. |
+| `429` or `402` | Usage cannot be read (timeout, network error, other HTTP error, odd shape), or a window is still flagged as limited after its reset time | Sets the account aside until `Retry-After`, or `fallbackCooldownMs` when the header is missing, switches, and retries. A later successful usage read does not end that cooldown early. |
 | `401` | Either | Marks the key invalid, switches, and retries. |
 | `403` | Either | Returns the response unchanged: no switch, no state change. |
 | Any other status | Either | Returns the response unchanged. |
@@ -114,14 +115,14 @@ Restart OpenCode after changing the configuration.
 
 ## Options
 
-All options are optional. Invalid values fall back to the default.
+All options are optional. Missing, wrong-type, or out-of-range values fall back to the default, except a non-empty `usageUrl` that is not a valid `https` URL: that fails closed (no usage request is sent and usage stays unknown).
 
 | Option | Default | Effect |
 | --- | --- | --- |
 | `pollIntervalMs` | `300000` (5 minutes) | How often every account's usage is refreshed in the background. Usage is also read at startup and after a limit. Set `0` to stop background polling; usage is then read on demand. |
 | `usageTimeoutMs` | `5000` | Timeout for one usage request. A timeout counts as unknown usage, not as an exhausted account. It also caps how long the first request after startup waits for the startup usage read. |
 | `fallbackCooldownMs` | `900000` (15 minutes) | How long an account is set aside after a limit when neither usage data nor `Retry-After` says when it recovers. |
-| `usageUrl` | `https://opencode.ai/zen/go/v1/usage` | Usage endpoint. Change it only if the endpoint moves. It must be `https`. |
+| `usageUrl` | `https://opencode.ai/zen/go/v1/usage` | Usage endpoint. Change it only if the endpoint moves. Must be a valid `https` URL; any other non-empty string fails closed and leaves usage unknown. |
 | `integrationID` | `opencode-go` | Integration whose key credentials are the accounts. |
 | `providerID` | `opencode-go` | Provider whose requests are switched between accounts. |
 
@@ -185,7 +186,7 @@ Pi keeps one key per provider, so the first account is Pi's own OpenCode Go logi
 /login opencode-go-2
 ```
 
-Once a slot holds a key, the next one (`opencode-go-3`, and so on, up to 20 accounts) appears after the next `/go-accounts`. `/logout` removes an account. The slots exist only inside a Pi session, so `pi auth login` in a shell can log in to the first account only. The first account must be connected (a login or `OPENCODE_API_KEY`), because Pi offers Go models only for a connected provider. An account without a name goes by its provider id. Accounts are separate from OpenCode's, but the same key may be used in both.
+Slots are synced at startup, on background polls, and on `/go-accounts` (or `go_accounts`): once a slot holds a key, the next one (`opencode-go-3`, and so on, up to 20 accounts) appears on the next sync, or right away when you run `/go-accounts`. `/logout` removes an account. The slots exist only inside a Pi session, so `pi auth login` in a shell can log in to the first account only. The first account must be connected (a login or `OPENCODE_API_KEY`), because Pi offers Go models only for a connected provider. An account without a name goes by its provider id. Accounts are separate from OpenCode's, but the same key may be used in both.
 
 ### What differs from OpenCode
 
@@ -201,7 +202,7 @@ Once a slot holds a key, the next one (`opencode-go-3`, and so on, up to 20 acco
 
 ## Usage data
 
-The plugin reads `GET https://opencode.ai/zen/go/v1/usage` with the account key as a bearer token. When a credential's metadata names a `server`, the request goes to that server's origin at `/zen/go/v1/usage`; an `orgID` in the metadata is sent as `x-opencode-org-id`. A URL that is not `https`, or a `server` value that does not parse as a URL, means no request is sent and usage stays unknown. Redirects are not followed.
+The plugin reads `GET https://opencode.ai/zen/go/v1/usage` with the account key as a bearer token. When a credential's metadata names a `server`, the request goes to that server's origin at `/zen/go/v1/usage`; an `orgID` in the metadata is sent as `x-opencode-org-id`. A URL that is not `https`, or a `usageUrl` or `server` value that does not parse as a URL, means no request is sent and usage stays unknown. Redirects are not followed.
 
 The response must contain `rolling`, `weekly`, and `monthly`, each with a status, a non-negative percentage, and an optional reset time as an ISO string or epoch milliseconds. A window is exhausted when the endpoint marks it rate-limited or when its percentage reaches 100. Extra fields are ignored; any shape the plugin does not understand becomes unknown usage, never a guess.
 
