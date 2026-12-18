@@ -250,6 +250,80 @@ describe("choosing an account for a request", () => {
     expect(input.request.headers.get("authorization")).toBe("Bearer opencode-managed");
   });
 
+  test("marks whitespace-only and embedded-newline keys invalid without throwing and fails over to the next valid account", async () => {
+    const harness = createHarness({
+      accounts: [
+        { id: "blank", label: "blank", key: "   " },
+        { id: "newline", label: "newline", key: "bad\nkey" },
+        { id: "c95", label: "cooper95", key: KEY_C95 },
+      ],
+      stored: "blank",
+      usage: { c95: headroom(20, T0 + 10 * DAY) },
+    });
+    await harness.switcher.init();
+
+    const input = await sentWith(harness);
+
+    expect(keyOf(input.request.headers)).toBe(KEY_C95);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.activated).toContain("c95");
+    expect(harness.reads).not.toContain("blank");
+    expect(harness.reads).not.toContain("newline");
+
+    const status = await harness.switcher.status();
+    expect(status).toContain("cooper95 (current) - eligible");
+    expect(status).toContain("blank - invalid key");
+    expect(status).toContain("newline - invalid key");
+    expect(status).not.toContain("bad\nkey");
+  });
+
+  test("trims surrounding whitespace and trailing newlines from resolved keys", async () => {
+    const harness = createHarness({
+      accounts: [{ id: "c9", label: "cooper9", key: `  ${KEY_C9}\r\n` }],
+      stored: "c9",
+    });
+    await harness.switcher.init();
+
+    const input = await sentWith(harness);
+
+    expect(keyOf(input.request.headers)).toBe(KEY_C9);
+    expect(await harness.switcher.status()).not.toContain("invalid key");
+  });
+
+  test("skips an account with an invalid key during onResponse failover and retries on the next valid account", async () => {
+    const harness = createHarness({
+      accounts: [
+        { id: "c9", label: "cooper9", key: KEY_C9 },
+        { id: "broken", label: "broken", key: "bad\nkey" },
+        { id: "c99", label: "cooper99", key: KEY_C99 },
+      ],
+      stored: "c9",
+      usage: {
+        c9: headroom(20, T0 + 5 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+    });
+    await harness.switcher.init();
+
+    const requestInput = await sentWith(harness);
+    expect(keyOf(requestInput.request.headers)).toBe(KEY_C9);
+
+    harness.setUsage("c9", exhaustedMonthly(T0 + 5 * DAY));
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("limited", { status: 429 }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C99]);
+    expect(harness.stored()).toBe("c99");
+    const status = await harness.switcher.status();
+    expect(status).toContain("cooper99 (current) - eligible");
+    expect(status).toContain("broken - invalid key");
+  });
+
   test("a third connected account becomes a candidate after the next poll", async () => {
     const harness = createHarness({
       accounts,
@@ -1019,6 +1093,26 @@ describe("status text", () => {
     expect(text.split("\n")[0]).toBe("Go Switch 1.0.0");
     expect(text).toContain("0 connected");
     expect(text).toContain("No OpenCode Go keys are connected");
+  });
+
+  test("sanitizes multiline, tab, and ANSI escape sequences in account labels", async () => {
+    const harness = createHarness({
+      accounts: [
+        { id: "c9", label: "\x1b[31mcooper\x1b[0m\n\t9\r", key: KEY_C9 },
+        { id: "c95", label: "\x1b[32m\n\t\x1b[0m", key: KEY_C95 },
+      ],
+      usage: { c9: headroom(10, T0 + 2 * DAY), c95: headroom(10, T0 + 5 * DAY) },
+    });
+    await harness.switcher.init();
+    await sentWith(harness);
+
+    const text = await harness.switcher.status();
+    expect(text).toContain("current: cooper 9 - ");
+    expect(text).toContain("cooper 9 (current) - eligible");
+    expect(text).toContain("c95 - eligible");
+    expect(text).not.toContain("\x1b");
+    expect(text).not.toContain("\t");
+    expect(harness.notifications).toEqual([{ label: "cooper 9", reason: "startup: earliest monthly reset" }]);
   });
 });
 

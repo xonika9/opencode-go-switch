@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Fixed
+
+- Pi `/login` now rejects an account name that equals or contains the API key, without echoing the key, so pasting a key into the name prompt cannot persist or display it.
+- Whitespace-only API keys and keys containing ASCII control characters are now marked invalid and fail over to the next usable account instead of failing header construction.
+- Account labels now strip ANSI escape sequences and control characters and collapse newlines/tabs into single-line text in status output and switch notifications.
+
 ## 26.11.2201 - 2026-11-22
 
 ### Added

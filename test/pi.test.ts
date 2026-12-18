@@ -290,6 +290,72 @@ describe("accounts", () => {
 
     expect(await command()).toContain("No OpenCode Go keys are connected. Add one with /login opencode-go.");
   });
+
+  test("rejects login when the account name equals or contains the API key, without echoing it", async () => {
+    fakeGo(new Set());
+    const { runtime, command } = await startedWith({ [GO]: credential(KEY_ONE, "one") });
+
+    for (const badLabel of [KEY_TWO, `personal ${KEY_TWO}`]) {
+      const answers: Record<string, string> = { text: badLabel, secret: KEY_TWO };
+      let caught: unknown;
+      try {
+        await runtime.login(SECOND, "api_key", {
+          prompt: async (prompt: AuthPrompt) => answers[prompt.type] ?? "",
+          notify: () => undefined,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toContain("Account name must not contain the API key");
+      expect((caught as Error).message).not.toContain(KEY_TWO);
+    }
+
+    const status = await command();
+    expect(status).toContain("OpenCode Go accounts (1 connected)");
+    expect(status).not.toContain(KEY_TWO);
+  });
+
+  test("sanitizes multiline, tab, and ANSI escapes in account labels on login and load", async () => {
+    fakeGo(new Set());
+    const { runtime, command } = await startedWith({
+      [GO]: credential(KEY_ONE, "\x1b[31mfirst\x1b[0m\n\taccount"),
+    });
+
+    const answers: Record<string, string> = {
+      text: "\x1b[32msecond\x1b[0m\r\n\tline\x1b]8;;https://evil.test\x07!\x1b]8;;\x07",
+      secret: KEY_TWO,
+    };
+    await runtime.login(SECOND, "api_key", {
+      prompt: async (prompt: AuthPrompt) => answers[prompt.type] ?? "",
+      notify: () => undefined,
+    });
+
+    const status = await command("second line!");
+    expect(status).toContain("current: second line! - explicitly selected");
+    expect(status).toContain("first account - eligible");
+    expect(status).toContain("second line! (current) - ");
+    expect(status).not.toContain("\x1b");
+    expect(status).not.toContain("\t");
+  });
+
+  test("marks whitespace-only and newline-containing Pi keys invalid and fails over to the next valid account", async () => {
+    const sent = fakeGo(new Set());
+    const { registry, command } = await startedWith({
+      [GO]: credential("   ", "blank"),
+      [SECOND]: credential("bad\nkey", "broken"),
+      "opencode-go-3": credential(KEY_TWO, "good"),
+    });
+
+    await ask(registry);
+
+    expect(sent.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${KEY_TWO}`]);
+    const status = await command();
+    expect(status).toContain("good (current) - eligible");
+    expect(status).toContain("blank - invalid key");
+    expect(status).toContain("broken - invalid key");
+    expect(status).not.toContain("bad\nkey");
+  });
 });
 
 describe("provider registration", () => {

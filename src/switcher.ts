@@ -80,6 +80,44 @@ const RESTORED = "restored from storage";
 /** Headers that carry the bare key: Anthropic's and Google's. */
 const KEY_HEADERS = ["x-api-key", "x-goog-api-key"] as const;
 
+/** ASCII control chars and non-Latin-1 chars that Fetch rejects in HTTP headers. */
+const INVALID_KEY_CHARS = /[\x00-\x1f\x7f]|[^\x00-\xff]/;
+
+/** ANSI escape sequences (CSI, OSC, and 2-byte ESC) that could spoof terminal output. */
+const ANSI_ESCAPE =
+  /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|\x9b[0-?]*[ -/]*[@-~]/g;
+
+/** Remaining control characters outside normal whitespace. */
+const CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+
+/** Trims a resolved API key and rejects empty or control-character values without echoing them. */
+export function normalizeKey(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (trimmed === "" || INVALID_KEY_CHARS.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/** Strips ANSI escapes and control characters and collapses whitespace into a single line. */
+export function sanitizeLabel(raw: string): string {
+  return raw
+    .replace(ANSI_ESCAPE, "")
+    .replace(CONTROL_CHARS, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeCredential(credential: UsageCredential | undefined): UsageCredential | undefined {
+  if (credential === undefined) return undefined;
+  const key = normalizeKey(credential.key);
+  if (key === undefined) return undefined;
+  return key === credential.key ? credential : { ...credential, key };
+}
+
+function accountLabel(info: AccountInfo): string {
+  const label = sanitizeLabel(info.label);
+  return label === "" ? sanitizeLabel(info.id) || info.id : label;
+}
+
 /**
  * Puts the key on the request in whichever header the caller already uses, so the provider keeps
  * accepting it and no other account's key stays behind. A request with none of them gets an
@@ -130,9 +168,10 @@ export function createSwitcher(deps: SwitcherDeps) {
     const infos = await deps.loadAccounts();
     const previous = new Map(accounts.map((account) => [account.id, account] as const));
     accounts = infos.map((info) => {
+      const label = accountLabel(info);
       const before = previous.get(info.id);
-      if (before === undefined) return createAccount(info);
-      before.label = info.label;
+      if (before === undefined) return createAccount({ ...info, label });
+      before.label = label;
       before.disabled = info.disabled;
       return before;
     });
@@ -160,14 +199,15 @@ export function createSwitcher(deps: SwitcherDeps) {
         } catch {
           return;
         }
-        if (credential === undefined || credential.key === "") {
+        const normalized = normalizeCredential(credential);
+        if (normalized === undefined) {
           account.invalidKey = true;
           account.checkedAt = now;
           return;
         }
         let result: UsageResult;
         try {
-          result = await deps.readUsage(credential);
+          result = await deps.readUsage(normalized);
         } catch {
           result = { type: "unavailable" };
         }
@@ -265,11 +305,12 @@ export function createSwitcher(deps: SwitcherDeps) {
       // A store that failed to answer says nothing about the key itself.
       return undefined;
     }
-    if (credential === undefined || credential.key === "") {
+    const normalized = normalizeCredential(credential);
+    if (normalized === undefined) {
       markInvalid(id);
       return undefined;
     }
-    return credential;
+    return normalized;
   }
 
   /** Reads usage without letting a slow endpoint hold the request for longer than the budget. */
@@ -417,7 +458,7 @@ export function createSwitcher(deps: SwitcherDeps) {
         await syncAccounts().catch(() => undefined);
       }
 
-      const wanted = label?.trim();
+      const wanted = label === undefined ? undefined : sanitizeLabel(label);
       const refusal = wanted === undefined || wanted === "" ? null : await selectByLabel(wanted);
       const text = statusText();
       return refusal === null ? text : `${refusal}\n\n${text}`;
@@ -455,12 +496,23 @@ export function createSwitcher(deps: SwitcherDeps) {
           }
         }
 
-        const credential = await keyFor(account.id);
-        if (credential === undefined) return;
+        let credential = await keyFor(account.id);
+        const tried = new Set<string>([account.id]);
+        while (credential === undefined) {
+          if (!account.invalidKey) return;
+          const now = deps.now();
+          const next = pickNext(accounts, now, tried);
+          if (next === undefined) return;
+          const cause = causeOf(account, classify(account, now));
+          await switchTo(next, `switched: ${cause}`, cause);
+          account = next;
+          tried.add(account.id);
+          credential = await keyFor(account.id);
+        }
         const replaced = withKey(input.request, credential.key);
         requests.set(replaced, {
           accountID: account.id,
-          tried: new Set([account.id]),
+          tried,
           template: replaced.body === null ? undefined : cloneRequest(replaced),
         });
         input.request = replaced;
@@ -503,30 +555,39 @@ export function createSwitcher(deps: SwitcherDeps) {
               return;
             }
 
-            const target = await serialize(async () => {
-              const now = deps.now();
-              const active = currentAccount();
-              if (
-                active !== undefined &&
-                active.id !== accountID &&
-                !tried.has(active.id) &&
-                usableAsCurrent(active, now)
-              ) {
-                return active;
-              }
-              const next = pickNext(accounts, now, tried);
-              if (next === undefined) return undefined;
-              const failed = find(accountID);
-              const cause = failed === undefined ? "limit" : causeOf(failed, classify(failed, now));
-              await switchTo(next, `switched: ${cause}`, cause);
-              return next;
-            });
-            if (target === undefined) return;
-            if (tried.has(target.id)) return;
-            tried.add(target.id);
+            let target: Account | undefined;
+            let credential: UsageCredential | undefined;
+            while (true) {
+              const picked = await serialize(async () => {
+                const now = deps.now();
+                const active = currentAccount();
+                if (
+                  active !== undefined &&
+                  active.id !== accountID &&
+                  !tried.has(active.id) &&
+                  usableAsCurrent(active, now)
+                ) {
+                  return active;
+                }
+                const next = pickNext(accounts, now, tried);
+                if (next === undefined) return undefined;
+                const failed = find(accountID);
+                const cause = failed === undefined ? "limit" : causeOf(failed, classify(failed, now));
+                await switchTo(next, `switched: ${cause}`, cause);
+                return next;
+              });
+              if (picked === undefined || tried.has(picked.id)) return;
+              tried.add(picked.id);
 
-            const credential = await keyFor(target.id);
-            if (credential === undefined) return;
+              const resolved = await keyFor(picked.id);
+              if (resolved !== undefined) {
+                target = picked;
+                credential = resolved;
+                break;
+              }
+              if (!picked.invalidKey) return;
+              accountID = picked.id;
+            }
             const template = cloneRequest(base);
             if (template === undefined) return;
             const superseded = response;

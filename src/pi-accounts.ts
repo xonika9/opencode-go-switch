@@ -1,5 +1,6 @@
 import type { ApiKeyAuth, AuthResult, Provider } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { normalizeKey, sanitizeLabel } from "./switcher.ts";
 import type { AccountInfo } from "./types.ts";
 
 export const PROVIDER_ID = "opencode-go";
@@ -18,11 +19,18 @@ export function withNamedLogin(auth: ApiKeyAuth): ApiKeyAuth {
   return {
     ...auth,
     async login(interaction) {
-      const label = (
-        await interaction.prompt({ type: "text", message: "Account name (shown in /go-accounts)" })
-      ).trim();
-      const key = (await interaction.prompt({ type: "secret", message: "OpenCode Go API key" })).trim();
-      if (key === "") throw new Error("No API key entered");
+      const rawLabel = await interaction.prompt({
+        type: "text",
+        message: "Account name (shown in /go-accounts)",
+      });
+      const rawKey = await interaction.prompt({ type: "secret", message: "OpenCode Go API key" });
+      if (rawKey.trim() === "") throw new Error("No API key entered");
+      const key = normalizeKey(rawKey);
+      if (key === undefined) throw new Error("API key contains invalid characters");
+      const label = sanitizeLabel(rawLabel);
+      if ((label !== "" && (label === key || label.includes(key))) || rawLabel.includes(key)) {
+        throw new Error("Account name must not contain the API key");
+      }
       return label === ""
         ? { type: "api_key", key }
         : { type: "api_key", key, env: { [LABEL_ENV]: label } };
@@ -94,14 +102,15 @@ export function createPiAccounts(registry: Registry) {
           continue;
         }
         if (auth === undefined) continue;
-        const label = auth.env?.[LABEL_ENV]?.trim() ?? "";
+        const label = sanitizeLabel(auth.env?.[LABEL_ENV] ?? "");
         infos.push({ id, label: label === "" ? id : label, disabled: false });
       }
       return infos;
     },
 
     async resolve(id: string): Promise<{ key: string } | undefined> {
-      const key = (await registry.getProviderAuth(id))?.auth.apiKey;
+      const raw = (await registry.getProviderAuth(id))?.auth.apiKey;
+      const key = raw === undefined ? undefined : normalizeKey(raw);
       return key === undefined ? undefined : { key };
     },
 
