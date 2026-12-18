@@ -22,6 +22,10 @@ All notable changes to this project are documented in this file. The format is b
 - A `429` or `402` with `Retry-After: 0` or a past HTTP date now falls back to `fallbackCooldownMs` instead of leaving the limited account immediately selectable again.
 - Concurrent `429`/`402` responses on the same account now share one in-flight limit usage read, and the post-limit background refresh skips re-polling the account that was just checked.
 - Account switches across `onRequest`, `onResponse`, and explicit `go_accounts` selection are now serialized, preserve the original switch cause captured at failure time, and bound host persistence, activation, and notification side effects with `usageTimeoutMs` so a hung callback cannot wedge switching.
+- Evaluate every retry response in `onResponse` even when the connected account list shrinks while a retry is in flight, so a successful final retry is no longer discarded.
+- Resolve a candidate's key before committing a switch in `onRequest` and `onResponse`, skipping unresolvable accounts instead of activating/notifying for them or aborting failover.
+- Seed the tried-account set with the failing account when `onResponse` runs without recorded `onRequest` state, preventing immediate retries of the same account when `fallbackCooldownMs` is `0`.
+- Apply `Retry-After` / `fallbackCooldownMs` cooldown on a `429`/`402` when a transient credential-store error prevents reading usage, without marking the key invalid.
 
 ## 26.11.2201 - 2026-11-22
 

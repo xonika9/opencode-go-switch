@@ -105,11 +105,16 @@ export interface Harness {
   setNow(value: number): void;
   now(): number;
   addAccount(account: FakeAccount): void;
+  removeAccount(accountID: string): void;
+  setUnresolvable(accountID: string, value: boolean): void;
+  setResolveThrowsFor(accountID: string, value: boolean): void;
 }
 
 export function createHarness(input: HarnessOptions): Harness {
   const accounts = input.accounts.map((account) => ({ ...account }));
   const keys = new Map(accounts.map((account) => [account.id, account.key] as const));
+  const unresolvable = new Set<string>(input.unresolvable ?? []);
+  const resolveThrowsFor = new Set<string>();
   const usageResults = new Map<string, UsageResult>(Object.entries(input.usage ?? {}));
   const sent: SentRequest[] = [];
   const activated: string[] = [];
@@ -149,9 +154,11 @@ export function createHarness(input: HarnessOptions): Harness {
       return defaultAccounts();
     },
     resolveKey: async (accountID) => {
-      if (input.resolveThrows === true) throw new Error("credential store exploded");
+      if (input.resolveThrows === true || resolveThrowsFor.has(accountID)) {
+        throw new Error("credential store exploded");
+      }
       const fallback = (): UsageCredential | undefined => {
-        if (input.unresolvable?.includes(accountID) === true) return undefined;
+        if (unresolvable.has(accountID)) return undefined;
         const key = keys.get(accountID);
         return key === undefined ? undefined : { key };
       };
@@ -221,6 +228,19 @@ export function createHarness(input: HarnessOptions): Harness {
     addAccount: (account) => {
       accounts.push({ ...account });
       keys.set(account.id, account.key);
+    },
+    removeAccount: (accountID) => {
+      const index = accounts.findIndex((account) => account.id === accountID);
+      if (index !== -1) accounts.splice(index, 1);
+      keys.delete(accountID);
+    },
+    setUnresolvable: (accountID, value) => {
+      if (value) unresolvable.add(accountID);
+      else unresolvable.delete(accountID);
+    },
+    setResolveThrowsFor: (accountID, value) => {
+      if (value) resolveThrowsFor.add(accountID);
+      else resolveThrowsFor.delete(accountID);
     },
   };
 }
