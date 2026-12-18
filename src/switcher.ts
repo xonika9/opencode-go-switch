@@ -123,10 +123,12 @@ export function createSwitcher(deps: SwitcherDeps) {
   let timer: IntervalHandle | null = null;
   let polling: Promise<void> | null = null;
   let pollingIDs: ReadonlySet<string> | null = null;
+  let pollingPartial = false;
   let deciding: Promise<unknown> = Promise.resolve();
   let starting: Promise<void> | null = null;
   let syncEpoch = 0;
   let appliedSyncEpoch = 0;
+  const limitUsageReads = new Map<string, Promise<UsageResult>>();
   const requests = new WeakMap<Request, RequestState>();
   const revisions = new WeakMap<Account, number>();
 
@@ -178,8 +180,13 @@ export function createSwitcher(deps: SwitcherDeps) {
     bumpRevision(account);
   }
 
-  async function pollOnce(skipSync = false): Promise<void> {
-    if (!skipSync) {
+  interface PollOptions {
+    readonly skipSync?: boolean;
+    readonly excludeIDs?: ReadonlySet<string>;
+  }
+
+  async function pollOnce(opts?: PollOptions): Promise<void> {
+    if (!opts?.skipSync) {
       const synced = await withDeadline(
         syncAccounts().then(
           () => true,
@@ -191,7 +198,8 @@ export function createSwitcher(deps: SwitcherDeps) {
       if (!synced) return;
     }
     const now = deps.now();
-    const snapshot = accounts.filter((account) => !account.disabled);
+    const excludeIDs = opts?.excludeIDs;
+    const snapshot = accounts.filter((account) => !account.disabled && !excludeIDs?.has(account.id));
     pollingIDs = new Set(snapshot.map((account) => account.id));
     await Promise.all(
       snapshot.map(async (account) => {
@@ -232,12 +240,39 @@ export function createSwitcher(deps: SwitcherDeps) {
     );
   }
 
-  function refresh(skipSync = false): Promise<void> {
-    polling ??= pollOnce(skipSync).finally(() => {
-      polling = null;
-      pollingIDs = null;
+  function refresh(opts?: PollOptions): Promise<void> {
+    const partial = opts?.excludeIDs !== undefined && opts.excludeIDs.size > 0;
+    if (polling !== null) {
+      if (partial || !pollingPartial) return polling;
+      // A full refresh arrived while a limit-triggered partial poll was running; follow it with a
+      // full poll so excluded accounts are not missed.
+      const previous = polling;
+      pollingPartial = false;
+      const followOpts = opts?.skipSync ? { skipSync: true } : undefined;
+      const next = previous
+        .then(
+          () => pollOnce(followOpts),
+          () => pollOnce(followOpts),
+        )
+        .finally(() => {
+          if (polling === next) {
+            polling = null;
+            pollingIDs = null;
+          }
+        });
+      polling = next;
+      return next;
+    }
+    pollingPartial = partial;
+    const run = pollOnce(opts).finally(() => {
+      if (polling === run) {
+        polling = null;
+        pollingPartial = false;
+        pollingIDs = null;
+      }
     });
-    return polling;
+    polling = run;
+    return run;
   }
 
   async function boot(): Promise<boolean> {
@@ -246,7 +281,7 @@ export function createSwitcher(deps: SwitcherDeps) {
     } catch {
       return false;
     }
-    startupPoll = refresh(true);
+    startupPoll = refresh({ skipSync: true });
     startupWait = null;
     startupWaitDone = false;
     const stored = await deps.loadCurrent().catch(() => undefined);
@@ -336,15 +371,31 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   /** Reads usage without letting a slow endpoint hold the request for longer than the budget. */
-  function readUsageBounded(credential: UsageCredential, onTimeout: () => void): Promise<UsageResult> {
-    return withDeadline(
-      deps.readUsage(credential).catch((): UsageResult => ({ type: "unavailable" })),
-      deps.options.limitUsageBudgetMs,
-      () => {
-        onTimeout();
-        return { type: "unavailable" };
-      },
-    );
+  function readUsageBounded(
+    accountID: string,
+    credential: UsageCredential,
+    onTimeout: () => void,
+  ): Promise<UsageResult> {
+    let pending = limitUsageReads.get(accountID);
+    if (pending === undefined) {
+      let raw: Promise<UsageResult>;
+      try {
+        raw = deps.readUsage(credential);
+      } catch {
+        raw = Promise.resolve({ type: "unavailable" });
+      }
+      pending = raw
+        .catch((): UsageResult => ({ type: "unavailable" }))
+        .finally(() => {
+          if (limitUsageReads.get(accountID) === pending) limitUsageReads.delete(accountID);
+        });
+      limitUsageReads.set(accountID, pending);
+    }
+    return withDeadline(pending, deps.options.limitUsageBudgetMs, () => {
+      if (limitUsageReads.get(accountID) === pending) limitUsageReads.delete(accountID);
+      onTimeout();
+      return { type: "unavailable" };
+    });
   }
 
   /** Per-request memory of a usage endpoint that already ran out its budget once. */
@@ -361,18 +412,18 @@ export function createSwitcher(deps: SwitcherDeps) {
     if (account === undefined) return true;
     const credential = await keyFor(account.id);
     if (credential === undefined) return true;
-    const now = deps.now();
     // Once the endpoint has timed out in this request, the next account would only wait out the same
     // budget before reaching the same cooldown, so it goes there directly.
     const result: UsageResult = reads.slow
       ? { type: "unavailable" }
-      : await readUsageBounded(credential, () => {
+      : await readUsageBounded(account.id, credential, () => {
           reads.slow = true;
         });
+    const settledAt = deps.now();
     if (result.type === "usage") {
-      recordUsage(account, result.usage, now);
-      if (exhaustedWindow(result.usage, now) !== null) {
-        void refresh();
+      recordUsage(account, result.usage, settledAt);
+      if (exhaustedWindow(result.usage, settledAt) !== null) {
+        void refresh({ excludeIDs: new Set([account.id]) });
         return true;
       }
       // Real headroom: the limit did not come from a Go window, so the response stands.
@@ -385,10 +436,11 @@ export function createSwitcher(deps: SwitcherDeps) {
       bumpRevision(account);
       return true;
     }
-    const wait = retryAfterMs(response.headers.get("retry-after"), now);
-    account.cooldownUntil = now + (wait ?? deps.options.fallbackCooldownMs);
+    const wait = retryAfterMs(response.headers.get("retry-after"), settledAt);
+    const cooldownMs = wait !== null && wait > 0 ? wait : deps.options.fallbackCooldownMs;
+    account.cooldownUntil = settledAt + cooldownMs;
     bumpRevision(account);
-    void refresh();
+    void refresh({ excludeIDs: new Set([account.id]) });
     return true;
   }
 
@@ -413,9 +465,10 @@ export function createSwitcher(deps: SwitcherDeps) {
     const missingFromInFlight =
       polling !== null &&
       accounts.some((account) => !account.disabled && !pollingIDs?.has(account.id));
-    await refresh(skipSync);
+    const pollOpts = skipSync ? { skipSync: true } : undefined;
+    await refresh(pollOpts);
     if (missingFromInFlight && accounts.some((account) => isStale(account, deps.now()))) {
-      await refresh(skipSync);
+      await refresh(pollOpts);
     }
     return true;
   }

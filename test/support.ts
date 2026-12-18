@@ -75,6 +75,7 @@ export interface HarnessOptions {
   readonly usageStalls?: readonly string[];
   /** Per-account delay before a usage read answers, in milliseconds. */
   readonly usageDelayMs?: Readonly<Record<string, number>>;
+  readonly onReadUsage?: (accountID: string) => void | Promise<void>;
   readonly unresolvable?: readonly string[];
   readonly resolveThrows?: boolean;
   readonly loadAccountsFails?: boolean;
@@ -162,6 +163,7 @@ export function createHarness(input: HarnessOptions): Harness {
       const account = byKey(credential.key);
       if (account === undefined) return { type: "unavailable" };
       reads.push(account.id);
+      if (input.onReadUsage !== undefined) await input.onReadUsage(account.id);
       if (input.readUsage !== undefined) {
         return await input.readUsage(account.id, () => usageResults.get(account.id) ?? { type: "unavailable" });
       }

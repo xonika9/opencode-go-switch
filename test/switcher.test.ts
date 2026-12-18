@@ -571,6 +571,79 @@ describe("limits inside the response hook", () => {
     expect(harness.reads).toContain("c95");
   });
 
+  test("a limit's background refresh reads the other accounts without re-polling the account just checked", async () => {
+    const exhausted = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + DAY), c95: headroom(20, T0 + 5 * DAY) },
+      options: { pollIntervalMs: 0 },
+    });
+    await exhausted.switcher.init();
+    await exhausted.switcher.refresh();
+    const first = await sentWith(exhausted);
+    exhausted.reads.length = 0;
+    exhausted.setUsage("c9", exhaustedMonthly(T0 + DAY));
+
+    await exhausted.switcher.onResponse({
+      model: provider,
+      request: first.request,
+      response: new Response("rate limited", { status: 429 }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(exhausted.reads).toEqual(["c9", "c95"]);
+    expect(exhausted.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+
+    const unavailable = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + DAY), c95: headroom(20, T0 + 5 * DAY) },
+      options: { pollIntervalMs: 0 },
+    });
+    await unavailable.switcher.init();
+    await unavailable.switcher.refresh();
+    const second = await sentWith(unavailable);
+    unavailable.reads.length = 0;
+    unavailable.setUsage("c9", { type: "unavailable" });
+
+    await unavailable.switcher.onResponse({
+      model: provider,
+      request: second.request,
+      response: new Response("rate limited", { status: 429 }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(unavailable.reads).toEqual(["c9", "c95"]);
+    expect(unavailable.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+  });
+
+  test("a full refresh called during a limit's partial refresh still polls the excluded account", async () => {
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + DAY), c95: headroom(20, T0 + 5 * DAY) },
+      usageDelayMs: { c95: 25 },
+      options: { pollIntervalMs: 0 },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+    const requestInput = await sentWith(harness);
+    harness.reads.length = 0;
+    harness.setUsage("c9", { type: "unavailable" });
+
+    await harness.switcher.onResponse({
+      model: provider,
+      request: requestInput.request,
+      response: new Response("rate limited", { status: 429, headers: { "retry-after": "3600" } }),
+    });
+    harness.setUsage("c9", headroom(10, T0 + 2 * DAY));
+    await harness.switcher.refresh();
+
+    expect(harness.reads.filter((id) => id === "c9")).toHaveLength(2);
+    harness.setNow(T0 + 61 * MINUTE);
+    expect(await harness.switcher.status()).toContain("cooper9 - eligible");
+  });
+
   test("a poll interval of 0 starts no background polling", async () => {
     const harness = createHarness({ accounts, options: { pollIntervalMs: 0 } });
     await harness.switcher.start();
@@ -629,6 +702,130 @@ describe("limits inside the response hook", () => {
     });
     expect(await dated.switcher.status()).toContain(
       `cooper9 - cooling down until ${new Date(T0 + 5 * MINUTE).toISOString()}`,
+    );
+  });
+
+  test("Retry-After of 0 or a past HTTP date falls back to fallbackCooldownMs and blocks the limited account", async () => {
+    for (const header of ["0", new Date(T0 - MINUTE).toUTCString()]) {
+      const harness = createHarness({
+        accounts,
+        stored: "c9",
+        usage: { c9: { type: "unavailable" }, c95: headroom(20, T0 + 5 * DAY) },
+        options: { pollIntervalMs: 0 },
+      });
+      await harness.switcher.init();
+      await harness.switcher.refresh();
+
+      const first = await sentWith(harness);
+      expect(keyOf(first.request.headers)).toBe(KEY_C9);
+      const responseInput = {
+        model: provider,
+        request: first.request,
+        response: new Response("rate limited", { status: 429, headers: { "retry-after": header } }),
+      };
+      await harness.switcher.onResponse(responseInput);
+
+      expect(responseInput.response.status).toBe(200);
+      expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+      expect(harness.stored()).toBe("c95");
+      expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 cooling down" }]);
+      expect(await harness.switcher.status()).toContain(
+        `cooper9 - cooling down until ${new Date(T0 + 15 * MINUTE).toISOString()}`,
+      );
+
+      const next = await sentWith(harness);
+      expect(keyOf(next.request.headers)).toBe(KEY_C95);
+
+      // Even if cooper95 becomes exhausted, cooper9 stays out during its fallback cooldown.
+      harness.setUsage("c95", exhaustedMonthly(T0 + 5 * DAY));
+      await harness.switcher.refresh();
+      const blocked = await sentWith(harness);
+      expect(keyOf(blocked.request.headers)).toBe("opencode-managed");
+    }
+  });
+
+  test("clock advancing during a limit usage read bases cooldownUntil on the post-wait timestamp", async () => {
+    let advanceOnRead = false;
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: { type: "unavailable" }, c95: headroom(20, T0 + 5 * DAY) },
+      options: { pollIntervalMs: 0 },
+      onReadUsage: (accountID) => {
+        if (advanceOnRead && accountID === "c9") {
+          advanceOnRead = false;
+          harness.setNow(T0 + 2_000);
+        }
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const first = await sentWith(harness);
+    advanceOnRead = true;
+    const responseInput = {
+      model: provider,
+      request: first.request,
+      response: new Response("rate limited", { status: 429, headers: { "retry-after": "1" } }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 cooling down" }]);
+    expect(await harness.switcher.status()).toContain(
+      `cooper9 - cooling down until ${new Date(T0 + 3_000).toISOString()}`,
+    );
+
+    // At T0 + 2.5s cooper9 is still cooling down (until T0 + 3s) and must not be chosen.
+    harness.setNow(T0 + 2_500);
+    harness.setUsage("c95", exhaustedMonthly(T0 + 5 * DAY));
+    await harness.switcher.refresh();
+    const stillCooling = await sentWith(harness);
+    expect(keyOf(stillCooling.request.headers)).toBe("opencode-managed");
+
+    // Once the post-wait cooldown passes, cooper9 can be chosen again.
+    harness.setNow(T0 + 3_000);
+    const recovered = await sentWith(harness);
+    expect(keyOf(recovered.request.headers)).toBe(KEY_C9);
+  });
+
+  test("clock advancing past a flagged window's reset during a limit usage read still enters cooldown", async () => {
+    let advanceOnRead = false;
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + DAY), c95: headroom(20, T0 + 5 * DAY) },
+      options: { pollIntervalMs: 0 },
+      onReadUsage: (accountID) => {
+        if (advanceOnRead && accountID === "c9") {
+          advanceOnRead = false;
+          harness.setNow(T0 + 2_000);
+        }
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const first = await sentWith(harness);
+    harness.setUsage("c9", {
+      type: "usage",
+      usage: usage({ rolling: { percent: 100, limited: true, resetsAt: T0 + 1_000 } }),
+    });
+    advanceOnRead = true;
+    const responseInput = {
+      model: provider,
+      request: first.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+    expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 cooling down" }]);
+    expect(await harness.switcher.status()).toContain(
+      `cooper9 - cooling down until ${new Date(T0 + 2_000 + 15 * MINUTE).toISOString()}`,
     );
   });
 
@@ -731,6 +928,56 @@ describe("limits inside the response hook", () => {
     expect(harness.saved).toEqual(["c95"]);
     expect(harness.notifications).toHaveLength(1);
     expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95, KEY_C95]);
+  });
+
+  test("three parallel 429s on the same account share one limit usage read and all switch to cooper95", async () => {
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + DAY), c95: headroom(20, T0 + 5 * DAY) },
+      usageDelayMs: { c9: 30 },
+      options: { pollIntervalMs: 0 },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const first = await sentWith(harness);
+    const second = await sentWith(harness);
+    const third = await sentWith(harness);
+    harness.reads.length = 0;
+    harness.setUsage("c9", exhaustedMonthly(T0 + DAY));
+
+    const firstResponse = {
+      model: provider,
+      request: first.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    const secondResponse = {
+      model: provider,
+      request: second.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    const thirdResponse = {
+      model: provider,
+      request: third.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+
+    await Promise.all([
+      harness.switcher.onResponse(firstResponse),
+      harness.switcher.onResponse(secondResponse),
+      harness.switcher.onResponse(thirdResponse),
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(firstResponse.response.status).toBe(200);
+    expect(secondResponse.response.status).toBe(200);
+    expect(thirdResponse.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95, KEY_C95, KEY_C95]);
+    expect(harness.activated).toEqual(["c95"]);
+    expect(harness.saved).toEqual(["c95"]);
+    expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 monthly limit" }]);
+    expect(harness.reads).toEqual(["c9", "c95"]);
   });
 
   test("a response without recorded state never retries a blocked account", async () => {

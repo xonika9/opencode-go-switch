@@ -32,7 +32,7 @@ The plugin only reacts to the provider response for the `opencode-go` provider (
 | --- | --- | --- |
 | `429` or `402` | A fresh read shows no window flagged as limited | Leaves the response alone: this limit did not come from a Go window. |
 | `429` or `402` | A fresh read confirms an exhausted window | Marks the account exhausted, switches, and retries with the next account. |
-| `429` or `402` | Usage cannot be read (timeout, network error, HTTP error, odd shape), or a window is still flagged as limited after its reset time | Sets the account aside until `Retry-After`, or `fallbackCooldownMs` when the header is missing, switches, and retries. A later successful usage read does not end that cooldown early. |
+| `429` or `402` | Usage cannot be read (timeout, network error, HTTP error, odd shape), or a window is still flagged as limited after its reset time | Sets the account aside until `Retry-After` (measured once the usage check finishes), or `fallbackCooldownMs` when the header is missing, unparsable, zero, or in the past, switches, and retries. A later successful usage read does not end that cooldown early. |
 | `401` | Either | Marks the key invalid, switches, and retries. |
 | `403` | Either | Returns the response unchanged: no switch, no state change. |
 | Any other status | Either | Returns the response unchanged. |
