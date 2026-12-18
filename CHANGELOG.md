@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Fixed
+
+- Usage window `resetsAt` values that are zero, negative, outside the valid `Date` range, or non-ISO strings now degrade to an unknown reset time instead of crashing status formatting or clearing a rate-limited window early.
+- `Retry-After` parsing now enforces RFC 9110 `delay-seconds` and HTTP-date syntax, ignores zero/negative/past values, and caps extreme waits within a valid `Date` range.
+
 ## 26.11.2201 - 2026-11-22
 
 ### Added

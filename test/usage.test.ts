@@ -86,6 +86,21 @@ describe("parseUsage", () => {
     expect(parsed?.monthly.resetsAt).toBeNull();
   });
 
+  test("degrades out-of-range numeric and non-ISO string reset times to null while keeping limited", () => {
+    const badResets: unknown[] = [0, -1000, 1e18, 1e20, "0", "-5", "1970-01-01T00:00:00.000Z"];
+    for (const resetsAt of badResets) {
+      const parsed = parseUsage({
+        usage: {
+          rolling: { status: "ok", percent: 10 },
+          weekly: { status: "ok", percent: 20 },
+          monthly: { status: "rate-limited", percent: 100, resetsAt },
+        },
+      });
+      expect(parsed?.monthly.limited).toBe(true);
+      expect(parsed?.monthly.resetsAt).toBeNull();
+    }
+  });
+
   test("a rate-limited status is limited even below 100 percent", () => {
     const parsed = parseUsage({
       usage: {
@@ -578,5 +593,36 @@ describe("retryAfterMs", () => {
     expect(retryAfterMs(null, 0)).toBeNull();
     expect(retryAfterMs("", 0)).toBeNull();
     expect(retryAfterMs("soon", 0)).toBeNull();
+  });
+
+  test("rejects zero, negative, non-RFC numeric, and past HTTP-date values", () => {
+    const now = Date.parse("2026-01-01T00:01:00Z");
+    for (const header of ["0", "-5", "-1", "0x10", "1e5", "1e306"]) {
+      expect(retryAfterMs(header, now)).toBeNull();
+      expect(retryAfterMs(header, 0)).toBeNull();
+    }
+    expect(retryAfterMs("Thu, 01 Jan 2026 00:00:00 GMT", now)).toBeNull();
+    expect(retryAfterMs("Thu, 01 Jan 2026 00:01:00 GMT", now)).toBeNull();
+  });
+
+  test("caps huge delay-seconds and far-future HTTP dates within a valid Date range", () => {
+    const now = Date.parse("2026-01-01T00:00:00Z");
+    const maxDelay = 30 * 24 * 60 * 60 * 1_000;
+
+    const hugeSeconds = retryAfterMs("100000000000000", now);
+    expect(hugeSeconds).toBe(maxDelay);
+    expect(() => new Date(now + hugeSeconds!).toISOString()).not.toThrow();
+
+    const overflowSeconds = retryAfterMs("9".repeat(400), now);
+    expect(overflowSeconds).toBe(maxDelay);
+
+    const farFuture = retryAfterMs("Fri, 31 Dec 9999 23:59:59 GMT", now);
+    expect(farFuture).toBe(maxDelay);
+    expect(() => new Date(now + farFuture!).toISOString()).not.toThrow();
+
+    const nearLimitNow = 8_640_000_000_000_000 - 5_000;
+    const clamped = retryAfterMs("60", nearLimitNow);
+    expect(clamped).toBe(5_000);
+    expect(() => new Date(nearLimitNow + clamped!).toISOString()).not.toThrow();
   });
 });

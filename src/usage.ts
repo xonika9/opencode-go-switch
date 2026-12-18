@@ -12,6 +12,17 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 const RAW_ORG_CONTROL_CHARS = /[\x00-\x08\x0a-\x1f\x7f]/;
 const ORG_CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
+/** Maximum timestamp `Date#toISOString()` accepts without throwing `RangeError`. */
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+/** Upper bound on a `Retry-After` delay so extreme headers cannot lock an account indefinitely or overflow `Date`. */
+const MAX_RETRY_AFTER_MS = 30 * 24 * 60 * 60 * 1_000;
+
+const ISO_DATE_PREFIX = /^\d{4}-\d{2}-\d{2}/;
+const DELAY_SECONDS = /^\d+$/;
+/** Matches RFC 9110 HTTP-date prefixes (IMF-fixdate, RFC 850, asctime) so numeric strings never reach `Date.parse`. */
+const HTTP_DATE_PREFIX = /^[A-Za-z]{3,9},?\s/;
+
 export type UsageResult =
   | { readonly type: "usage"; readonly usage: Usage }
   | { readonly type: "invalid-key" }
@@ -33,6 +44,10 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
+function isValidReset(ms: number): boolean {
+  return Number.isFinite(ms) && ms > 0 && ms <= MAX_DATE_MS;
+}
+
 function parseWindow(value: unknown): UsageWindow | null {
   const window = asRecord(value);
   if (window === null) return null;
@@ -41,9 +56,12 @@ function parseWindow(value: unknown): UsageWindow | null {
   if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 0) return null;
   let resetsAt: number | null = null;
   if (typeof window.resetsAt === "string") {
-    const parsed = Date.parse(window.resetsAt);
-    if (Number.isFinite(parsed)) resetsAt = parsed;
-  } else if (typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt)) {
+    const raw = window.resetsAt.trim();
+    if (ISO_DATE_PREFIX.test(raw)) {
+      const parsed = Date.parse(raw);
+      if (isValidReset(parsed)) resetsAt = parsed;
+    }
+  } else if (typeof window.resetsAt === "number" && isValidReset(window.resetsAt)) {
     resetsAt = window.resetsAt;
   }
   return {
@@ -311,14 +329,22 @@ export async function fetchUsage(
   }
 }
 
-/** `Retry-After` in ms from now, accepting both delay-seconds and an HTTP date. */
+/** `Retry-After` in ms from now, accepting RFC 9110 delay-seconds and HTTP-date values. */
 export function retryAfterMs(header: string | null, now: number): number | null {
-  if (header === null) return null;
+  if (header === null || !Number.isFinite(now)) return null;
   const trimmed = header.trim();
   if (trimmed === "") return null;
-  const seconds = Number(trimmed);
-  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const ceiling = Math.min(MAX_RETRY_AFTER_MS, MAX_DATE_MS - now);
+  if (ceiling <= 0) return null;
+  if (DELAY_SECONDS.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (seconds <= 0) return null;
+    if (!Number.isFinite(seconds)) return ceiling;
+    const ms = seconds * 1_000;
+    return Number.isFinite(ms) ? Math.min(ms, ceiling) : ceiling;
+  }
+  if (!HTTP_DATE_PREFIX.test(trimmed)) return null;
   const date = Date.parse(trimmed);
-  if (Number.isFinite(date)) return Math.max(0, date - now);
-  return null;
+  if (!Number.isFinite(date) || date <= now) return null;
+  return Math.min(date - now, ceiling);
 }
