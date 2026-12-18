@@ -76,6 +76,7 @@ export interface HarnessOptions {
   /** Per-account delay before a usage read answers, in milliseconds. */
   readonly usageDelayMs?: Readonly<Record<string, number>>;
   readonly unresolvable?: readonly string[];
+  readonly loadAccountsThrows?: boolean;
   readonly resolveThrows?: boolean;
   readonly notifyThrows?: boolean;
   readonly fetchThrows?: boolean;
@@ -95,6 +96,9 @@ export interface Harness {
   setNow(value: number): void;
   now(): number;
   addAccount(account: FakeAccount): void;
+  setDisabled(accountID: string, disabled: boolean): void;
+  setKey(accountID: string, key: string | undefined): void;
+  setLoadAccountsThrows(throws: boolean): void;
 }
 
 export function createHarness(input: HarnessOptions): Harness {
@@ -108,6 +112,7 @@ export function createHarness(input: HarnessOptions): Harness {
   const reads: string[] = [];
   let stored: string | undefined = input.stored;
   let now = T0;
+  let loadAccountsThrows = input.loadAccountsThrows === true;
 
   const byKey = (key: string): FakeAccount | undefined =>
     accounts.find((account) => account.key === key);
@@ -123,12 +128,14 @@ export function createHarness(input: HarnessOptions): Harness {
       connectHint: "Connect one in the test host.",
       ...input.options,
     },
-    loadAccounts: async () =>
-      accounts.map((account) => ({
+    loadAccounts: async () => {
+      if (loadAccountsThrows) throw new Error("account store exploded");
+      return accounts.map((account) => ({
         id: account.id,
         label: account.label,
         disabled: account.disabled === true,
-      })),
+      }));
+    },
     resolveKey: async (accountID) => {
       if (input.resolveThrows === true) throw new Error("credential store exploded");
       if (input.unresolvable?.includes(accountID) === true) return undefined;
@@ -190,6 +197,20 @@ export function createHarness(input: HarnessOptions): Harness {
     addAccount: (account) => {
       accounts.push({ ...account });
       keys.set(account.id, account.key);
+    },
+    setDisabled: (accountID, disabled) => {
+      const account = accounts.find((entry) => entry.id === accountID);
+      if (account !== undefined) account.disabled = disabled;
+    },
+    setKey: (accountID, key) => {
+      if (key === undefined) {
+        keys.delete(accountID);
+      } else {
+        keys.set(accountID, key);
+      }
+    },
+    setLoadAccountsThrows: (throws) => {
+      loadAccountsThrows = throws;
     },
   };
 }

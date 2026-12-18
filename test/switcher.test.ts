@@ -250,6 +250,53 @@ describe("choosing an account for a request", () => {
     expect(input.request.headers.get("authorization")).toBe("Bearer opencode-managed");
   });
 
+  test("keyFor marks an account invalid when its key disappears after startup, so the next request picks another account", async () => {
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + 2 * DAY), c95: headroom(20, T0 + 5 * DAY) },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    // Key disappears after startup poll so onRequest reaches keyFor("c9") directly.
+    harness.setKey("c9", undefined);
+    const first = { model: provider, request: jsonRequest() };
+    await harness.switcher.onRequest(first);
+    expect(keyOf(first.request.headers)).toBe("opencode-managed");
+
+    // Now c9 is marked invalid; the next request switches to c95 and skips c9.
+    const second = { model: provider, request: jsonRequest() };
+    await harness.switcher.onRequest(second);
+    expect(keyOf(second.request.headers)).toBe(KEY_C95);
+    expect(keyOf(second.request.headers)).not.toBe(KEY_C9);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 invalid key" }]);
+    expect(await harness.switcher.status()).toContain("cooper9 - invalid key");
+  });
+
+  test("switches away when the current account becomes disabled on refresh", async () => {
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + 2 * DAY), c95: headroom(20, T0 + 5 * DAY) },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    harness.setDisabled("c9", true);
+    await harness.switcher.refresh();
+    expect(await harness.switcher.status()).toContain("current: cooper9 - disabled");
+
+    const input = await sentWith(harness);
+    expect(keyOf(input.request.headers)).toBe(KEY_C95);
+    expect(keyOf(input.request.headers)).not.toBe(KEY_C9);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.activated).toEqual(["c95"]);
+    expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 disabled" }]);
+    expect(await harness.switcher.status()).toContain("current: cooper95 - switched: cooper9 disabled");
+  });
+
   test("a third connected account becomes a candidate after the next poll", async () => {
     const harness = createHarness({
       accounts,
@@ -790,6 +837,156 @@ describe("limits inside the response hook", () => {
 
     expect(responseInput.response).toBe(ok);
   });
+
+  test("three-account failover chain skips earlier failures and succeeds on the third account", async () => {
+    let attempts = 0;
+    const harness = createHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: headroom(30, T0 + 10 * DAY),
+        c95: headroom(20, T0 + 5 * DAY),
+        c99: headroom(40, T0 + DAY),
+      },
+      respond: () => {
+        attempts += 1;
+        if (attempts === 1) {
+          harness.setUsage("c99", exhaustedMonthly(T0 + DAY));
+          return new Response("limited again", { status: 429 });
+        }
+        return new Response("third time ok", { status: 200 });
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const requestInput = await sentWith(harness);
+    expect(keyOf(requestInput.request.headers)).toBe(KEY_C9);
+
+    harness.setUsage("c9", exhaustedMonthly(T0 + 10 * DAY));
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("limited", { status: 429 }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(await responseInput.response.text()).toBe("third time ok");
+    // c99 is tried first (earliest reset), then c95 succeeds; c9 is never retried.
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C99, KEY_C95]);
+    expect(harness.sent.map((entry) => entry.key)).not.toContain(KEY_C9);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.activated).toEqual(["c99", "c95"]);
+    expect(harness.notifications).toEqual([
+      { label: "cooper99", reason: "cooper9 monthly limit" },
+      { label: "cooper95", reason: "cooper99 monthly limit" },
+    ]);
+  });
+
+  test("retries a bodyless GET request on the next account", async () => {
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + 2 * DAY), c95: headroom(20, T0 + 5 * DAY) },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const getRequest = new Request("https://opencode.ai/zen/go/v1/models", {
+      method: "GET",
+      headers: { authorization: "Bearer opencode-managed" },
+    });
+    const requestInput = { model: provider, request: getRequest };
+    await harness.switcher.onRequest(requestInput);
+    expect(keyOf(requestInput.request.headers)).toBe(KEY_C9);
+    expect(requestInput.request.body).toBeNull();
+
+    harness.setUsage("c9", exhaustedMonthly(T0 + 2 * DAY));
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("limited", { status: 429 }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent).toHaveLength(1);
+    expect(harness.sent[0]?.method).toBe("GET");
+    expect(harness.sent[0]?.body).toBe("");
+    expect(harness.sent[0]?.key).toBe(KEY_C95);
+    expect(harness.sent[0]?.key).not.toBe(KEY_C9);
+    expect(harness.stored()).toBe("c95");
+  });
+
+  test("a request whose body is already disturbed leaves the 429 untouched when cloneRequest fails", async () => {
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: exhaustedMonthly(T0 + 2 * DAY), c95: headroom(20, T0 + 5 * DAY) },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const disturbed = jsonRequest();
+    // Consume the body so request.clone() throws inside cloneRequest().
+    await disturbed.text();
+    const limited = new Response("rate limited", { status: 429 });
+    const responseInput = { model: provider, request: disturbed, response: limited };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response).toBe(limited);
+    expect(harness.sent).toHaveLength(0);
+    expect(harness.activated).toEqual([]);
+  });
+
+  test("onRetry handles mixed-block accounts: declines only when every account is confirmed out", async () => {
+    const decide = async (harness: ReturnType<typeof createHarness>, status?: number) => {
+      const input: RetryInput = { error: { status }, attempt: 1, decision: { retry: true, delay: 1_000 } };
+      await harness.switcher.onRetry(input);
+      return input.decision;
+    };
+    const declined = { retry: false } as const;
+    const untouched = { retry: true, delay: 1_000 } as const;
+
+    // Exhausted + cooling down -> cooling down is not confirmedOut -> retry stays true.
+    const exhaustedAndCooling = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: { type: "unavailable" }, c95: exhaustedMonthly(T0 + 2 * DAY) },
+    });
+    await exhaustedAndCooling.switcher.init();
+    await exhaustedAndCooling.switcher.refresh();
+    const req = await sentWith(exhaustedAndCooling);
+    await exhaustedAndCooling.switcher.onResponse({
+      model: provider,
+      request: req.request,
+      response: new Response("rate limited", { status: 429 }),
+    });
+    expect(await decide(exhaustedAndCooling, 429)).toEqual(untouched);
+    expect(await decide(exhaustedAndCooling, 402)).toEqual(untouched);
+
+    // Disabled + unknown -> unknown is not confirmedOut -> retry stays true.
+    const disabledAndUnknown = createHarness({
+      accounts: [{ ...accounts[0]!, disabled: true }, accounts[1]!],
+      usage: { c95: { type: "unavailable" } },
+    });
+    await disabledAndUnknown.switcher.init();
+    await disabledAndUnknown.switcher.refresh();
+    expect(await decide(disabledAndUnknown, 429)).toEqual(untouched);
+
+    // Exhausted + invalid-key + disabled -> all confirmedOut -> retry declined for 429/402 only.
+    const allConfirmedOut = createHarness({
+      accounts: [allAccounts[0]!, allAccounts[1]!, { ...allAccounts[2]!, disabled: true }],
+      usage: { c9: exhaustedMonthly(T0 + DAY), c95: { type: "invalid-key" } },
+    });
+    await allConfirmedOut.switcher.init();
+    await allConfirmedOut.switcher.refresh();
+    expect(await decide(allConfirmedOut, 429)).toEqual(declined);
+    expect(await decide(allConfirmedOut, 402)).toEqual(declined);
+    expect(await decide(allConfirmedOut, 401)).toEqual(untouched);
+    expect(await decide(allConfirmedOut, undefined)).toEqual(untouched);
+  });
 });
 
 describe("the current account and explicit selection", () => {
@@ -1061,5 +1258,33 @@ describe("hook safety", () => {
       attempt: 1,
       decision: { retry: true, delay: 500 },
     });
+  });
+
+  test("loadAccounts failure in boot() and pollOnce() resolves safely without crashing", async () => {
+    const bootFails = createHarness({ accounts, loadAccountsThrows: true });
+    await bootFails.switcher.init();
+    expect(await bootFails.switcher.status()).toContain("0 connected");
+
+    const req = jsonRequest();
+    const input = { model: provider, request: req };
+    await bootFails.switcher.onRequest(input);
+    expect(input.request).toBe(req);
+
+    // pollOnce() failure preserves previously synced accounts and current choice.
+    const pollFails = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + 2 * DAY), c95: headroom(20, T0 + 5 * DAY) },
+    });
+    await pollFails.switcher.init();
+    await pollFails.switcher.refresh();
+
+    pollFails.setLoadAccountsThrows(true);
+    await pollFails.switcher.refresh();
+
+    const next = await sentWith(pollFails);
+    expect(keyOf(next.request.headers)).toBe(KEY_C9);
+    expect(keyOf(next.request.headers)).not.toBe(KEY_C95);
+    expect(await pollFails.switcher.status()).toContain("OpenCode Go accounts (2 connected)");
   });
 });
