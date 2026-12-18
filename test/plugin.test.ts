@@ -70,6 +70,16 @@ interface FakeHost {
   readonly throwOnDispose?: string;
   /** Rejects the tool registration, failing setup after the hooks are registered. */
   readonly toolThrows?: boolean;
+  /** Custom keys for c9 and c95. */
+  readonly keys?: { readonly c9: string; readonly c95: string };
+  /** Error message thrown by `integration.connection.resolve`. */
+  readonly resolveThrows?: string;
+  /** Error message thrown by `credential.activate`. */
+  readonly activateThrows?: string;
+  /** Error message thrown by `storage.set`. */
+  readonly storageSetThrows?: string;
+  /** Error message thrown by `rpc.events.emit`. */
+  readonly rpcEmitThrows?: string;
 }
 
 function fakeContext(options: Record<string, unknown> = {}, host: FakeHost = {}): FakeContextResult {
@@ -99,6 +109,7 @@ function fakeContext(options: Record<string, unknown> = {}, host: FakeHost = {})
     storage: {
       get: async (key: string) => storage.get(key),
       set: async (key: string, value: unknown) => {
+        if (host.storageSetThrows !== undefined) throw new Error(host.storageSetThrows);
         storage.set(key, value);
       },
       remove: async (key: string) => {
@@ -109,12 +120,16 @@ function fakeContext(options: Record<string, unknown> = {}, host: FakeHost = {})
     integration: {
       get: async () => ({ location: {}, data: { id: "opencode-go", name: "OpenCode Go", methods: [], connections } }),
       connection: {
-        resolve: async (connection: { id?: string }) =>
-          connection.id === "c9"
-            ? { type: "key", key: KEY_NINE }
+        resolve: async (connection: { id?: string }) => {
+          if (host.resolveThrows !== undefined) throw new Error(host.resolveThrows);
+          const keyNine = host.keys?.c9 ?? KEY_NINE;
+          const keyNinetyFive = host.keys?.c95 ?? KEY_NINETY_FIVE;
+          return connection.id === "c9"
+            ? { type: "key", key: keyNine }
             : connection.id === "c95"
-              ? { type: "key", key: KEY_NINETY_FIVE }
-              : undefined,
+              ? { type: "key", key: keyNinetyFive }
+              : undefined;
+        },
         active: async () => undefined,
         status: async () => undefined,
       },
@@ -123,6 +138,7 @@ function fakeContext(options: Record<string, unknown> = {}, host: FakeHost = {})
     },
     credential: {
       activate: async ({ credentialID }: { credentialID: string }) => {
+        if (host.activateThrows !== undefined) throw new Error(host.activateThrows);
         activated.push(credentialID);
       },
     },
@@ -151,6 +167,7 @@ function fakeContext(options: Record<string, unknown> = {}, host: FakeHost = {})
           events: {
             emit: async (name: string, data: unknown) => {
               events.push({ name, data });
+              if (host.rpcEmitThrows !== undefined) throw new Error(host.rpcEmitThrows);
             },
           },
           dispose: dispose("rpc"),
@@ -200,11 +217,6 @@ function retryInput(status: number) {
     attempt: 2,
     decision: { retry: true, delay: 500 } as { retry: boolean; delay?: number },
   };
-}
-
-async function waitFor(check: () => boolean, timeoutMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!check() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
 }
 
 describe("server plugin wiring", () => {
@@ -378,25 +390,105 @@ describe("server plugin wiring", () => {
 
   test("cleanup disposes every registration and stops polling, even when one dispose throws", async () => {
     let polls = 0;
-    stubFetch(() => {
+    let notifyIntervalStarted: (() => void) | undefined;
+    const intervalStarted = new Promise<void>((resolve) => {
+      notifyIntervalStarted = resolve;
+    });
+    let releaseIntervalPoll: (() => void) | undefined;
+    const intervalGate = new Promise<void>((resolve) => {
+      releaseIntervalPoll = resolve;
+    });
+
+    stubFetch(async () => {
       polls += 1;
+      // Polls 1-2 are the startup poll; polls 3-4 are the first interval tick.
+      // Holding the interval tick behind a latch prevents any 3rd poll from racing cleanup().
+      if (polls >= 3) {
+        if (polls === 4) notifyIntervalStarted?.();
+        await intervalGate;
+      }
       return new Response(usagePayload, { status: 200 });
     });
-    const fake = fakeContext({ pollIntervalMs: 10 }, { throwOnDispose: "http.request" });
+    const fake = fakeContext({ pollIntervalMs: 5 }, { throwOnDispose: "http.request" });
     const plugin = await loadServer();
     const cleanup = await plugin.setup(fake.ctx as never);
 
-    await waitFor(() => polls >= 4, 3_000);
-    expect(polls).toBeGreaterThanOrEqual(4);
+    await intervalStarted;
+    expect(polls).toBe(4);
     expect(fake.disposed).toEqual([]);
 
     await cleanup?.();
     expectDisposed(fake.disposed, ["http.request", "http.response", "retry", "tool", "rpc"]);
 
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    const afterCleanup = polls;
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(polls).toBe(afterCleanup);
+    releaseIntervalPoll?.();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(polls).toBe(4);
+  });
+
+  test("sentinel keys injected into thrown dependency errors never leak into tool output, refusals, RPC, or storage", async () => {
+    const sentinelNine = "sentinel-secret-key-plugin-alpha-999";
+    const sentinelNinetyFive = "sentinel-secret-key-plugin-beta-888";
+    const assertNoSentinels = (...values: readonly unknown[]): void => {
+      for (const value of values) {
+        const text = typeof value === "string" ? value : JSON.stringify(value);
+        expect(text).not.toContain(sentinelNine);
+        expect(text).not.toContain(sentinelNinetyFive);
+      }
+    };
+
+    stubFetch(() => {
+      throw new Error(`network failure carrying ${sentinelNine} and ${sentinelNinetyFive}`);
+    });
+    const resolveFails = fakeContext(
+      { pollIntervalMs: 0 },
+      {
+        keys: { c9: sentinelNine, c95: sentinelNinetyFive },
+        resolveThrows: `resolve failed for ${sentinelNine}`,
+      },
+    );
+    const plugin = await loadServer();
+    const cleanupResolve = await plugin.setup(resolveFails.ctx as never);
+    try {
+      const status = (await resolveFails.tool().execute({}, {})).content ?? "";
+      const unknownRefusal = (await resolveFails.tool().execute({ select: "missing" }, {})).content ?? "";
+      expect(unknownRefusal).toContain('Refused: no connected account is labelled "missing"');
+      assertNoSentinels(status, unknownRefusal, resolveFails.events, [...resolveFails.storage.values()]);
+    } finally {
+      await cleanupResolve?.();
+    }
+
+    const switchDepsFail = fakeContext(
+      { pollIntervalMs: 0 },
+      {
+        keys: { c9: sentinelNine, c95: sentinelNinetyFive },
+        activateThrows: `activate failed for ${sentinelNinetyFive}`,
+        storageSetThrows: `storage.set failed for ${sentinelNinetyFive}`,
+        rpcEmitThrows: `rpc.emit failed for ${sentinelNinetyFive}`,
+      },
+    );
+    const cleanupSwitch = await plugin.setup(switchDepsFail.ctx as never);
+    try {
+      const req = requestInput();
+      await switchDepsFail.hooks.find((h) => h.name === "http.request")?.run(req);
+      await switchDepsFail.hooks.find((h) => h.name === "http.response")?.run({
+        ...req,
+        response: new Response("rate limited", { status: 429 }),
+      });
+      await switchDepsFail.hooks.find((h) => h.name === "retry")?.run(retryInput(429));
+
+      const status = (await switchDepsFail.tool().execute({}, {})).content ?? "";
+      const coolingRefusal = (await switchDepsFail.tool().execute({ select: "cooper9" }, {})).content ?? "";
+      expect(coolingRefusal).toContain('Refused: "cooper9" is cooling down');
+      assertNoSentinels(
+        status,
+        coolingRefusal,
+        switchDepsFail.events,
+        [...switchDepsFail.storage.values()],
+        switchDepsFail.activated,
+      );
+    } finally {
+      await cleanupSwitch?.();
+    }
   });
 
   test("a setup that fails part way disposes the hooks it already registered", async () => {
