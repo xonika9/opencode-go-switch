@@ -27,8 +27,10 @@ interface Options extends SwitcherOptions {
   readonly providerID: string;
 }
 
-function numberOption(value: unknown, fallback: number, min: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < min) return fallback;
+const MAX_TIMER_MS = 2_147_483_647;
+
+function numberOption(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max) return fallback;
   return Math.floor(value);
 }
 
@@ -37,15 +39,16 @@ function stringOption(value: unknown, fallback: string): string {
   return value.trim();
 }
 
-export function readOptions(raw: Readonly<Record<string, unknown>>): Options {
+export function readOptions(raw?: Readonly<Record<string, unknown>> | null): Options {
+  const input = raw !== null && raw !== undefined && typeof raw === "object" ? raw : {};
   return {
-    pollIntervalMs: numberOption(raw.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS, 0),
-    usageTimeoutMs: numberOption(raw.usageTimeoutMs, DEFAULT_USAGE_TIMEOUT_MS, 1),
-    fallbackCooldownMs: numberOption(raw.fallbackCooldownMs, DEFAULT_FALLBACK_COOLDOWN_MS, 0),
+    pollIntervalMs: numberOption(input.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS, 0, MAX_TIMER_MS),
+    usageTimeoutMs: numberOption(input.usageTimeoutMs, DEFAULT_USAGE_TIMEOUT_MS, 1, MAX_TIMER_MS),
+    fallbackCooldownMs: numberOption(input.fallbackCooldownMs, DEFAULT_FALLBACK_COOLDOWN_MS, 1, MAX_TIMER_MS),
     limitUsageBudgetMs: DEFAULT_LIMIT_USAGE_BUDGET_MS,
-    usageUrl: stringOption(raw.usageUrl, DEFAULT_USAGE_URL),
-    integrationID: stringOption(raw.integrationID, "opencode-go"),
-    providerID: stringOption(raw.providerID, "opencode-go"),
+    usageUrl: stringOption(input.usageUrl, DEFAULT_USAGE_URL),
+    integrationID: stringOption(input.integrationID, "opencode-go"),
+    providerID: stringOption(input.providerID, "opencode-go"),
     version: VERSION,
     connectHint: "Add one under Integrations in OpenCode settings.",
   };
@@ -55,7 +58,7 @@ export default Plugin.define({
   id: "opencode-go-switch",
   async setup(ctx) {
     const options = readOptions(ctx.options);
-    const connections = new Map<string, IntegrationConnection>();
+    let connections = new Map<string, IntegrationConnection>();
     const disposers: Array<() => Promise<void> | void> = [];
     let emitSwitch: ((event: { label: string; reason: string }) => Promise<void>) | undefined;
 
@@ -65,18 +68,19 @@ export default Plugin.define({
       options,
       loadAccounts: async (): Promise<readonly AccountInfo[]> => {
         const result = await ctx.integration.get({ integrationID: options.integrationID });
-        connections.clear();
+        const next = new Map<string, IntegrationConnection>();
         const infos: AccountInfo[] = [];
         for (const connection of result.data.connections) {
           if (connection.type !== "credential" || connection.method !== "key") continue;
-          connections.set(connection.id, connection);
-          const label = connection.label.trim();
+          next.set(connection.id, connection);
+          const label = typeof connection.label === "string" ? connection.label.trim() : "";
           infos.push({
             id: connection.id,
             label: label === "" ? connection.id : label,
-            disabled: connection.status !== undefined,
+            disabled: connection.status != null,
           });
         }
+        connections = next;
         return infos;
       },
       resolveKey: async (accountID) => {

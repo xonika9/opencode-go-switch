@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Fixed
+
+- OpenCode plugin options now guard against missing options objects, reject `0` for `fallbackCooldownMs`, and cap `pollIntervalMs`, `usageTimeoutMs`, and `fallbackCooldownMs` at `2147483647` ms so invalid or overflowing timer values fall back to defaults.
+- OpenCode connection loading now swaps the connection map atomically after parsing, handles missing or non-string labels, and treats `status: null` as enabled instead of disabled, preserving prior connections if a reload fails.
+- The OpenCode TUI plugin now catches errors from RPC subscription and toast rendering so an unavailable RPC contract or failing toast degrades to a no-op.
+
 ## 26.11.2201 - 2026-11-22
 
 ### Added
