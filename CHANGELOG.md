@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Fixed
+
+- Evaluate every retry response in `onResponse` even when the connected account list shrinks while a retry is in flight, so a successful final retry is no longer discarded.
+- Resolve a candidate's key before committing a switch in `onRequest` and `onResponse`, skipping unresolvable accounts instead of activating/notifying for them or aborting failover.
+- Seed the tried-account set with the failing account when `onResponse` runs without recorded `onRequest` state, preventing immediate retries of the same account when `fallbackCooldownMs` is `0`.
+- Apply `Retry-After` / `fallbackCooldownMs` cooldown on a `429`/`402` when a transient credential-store error prevents reading usage, without marking the key invalid.
+
 ## 26.11.2201 - 2026-11-22
 
 ### Added

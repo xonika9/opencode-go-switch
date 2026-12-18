@@ -272,6 +272,22 @@ export function createSwitcher(deps: SwitcherDeps) {
     return credential;
   }
 
+  interface ResolvedChoice {
+    readonly account: Account;
+    readonly credential: UsageCredential;
+  }
+
+  /** Picks the first eligible candidate whose key resolves, skipping and recording unresolvable ones. */
+  async function pickWithKey(tried: Set<string>): Promise<ResolvedChoice | undefined> {
+    for (;;) {
+      const candidate = pickNext(accounts, deps.now(), tried);
+      if (candidate === undefined) return undefined;
+      tried.add(candidate.id);
+      const credential = await keyFor(candidate.id);
+      if (credential !== undefined) return { account: candidate, credential };
+    }
+  }
+
   /** Reads usage without letting a slow endpoint hold the request for longer than the budget. */
   function readUsageBounded(credential: UsageCredential, onTimeout: () => void): Promise<UsageResult> {
     return withDeadline(
@@ -297,29 +313,32 @@ export function createSwitcher(deps: SwitcherDeps) {
     const account = find(id);
     if (account === undefined) return true;
     const credential = await keyFor(account.id);
-    if (credential === undefined) return true;
     const now = deps.now();
-    // Once the endpoint has timed out in this request, the next account would only wait out the same
-    // budget before reaching the same cooldown, so it goes there directly.
-    const result: UsageResult = reads.slow
-      ? { type: "unavailable" }
-      : await readUsageBounded(credential, () => {
-          reads.slow = true;
-        });
-    if (result.type === "usage") {
-      recordUsage(account, result.usage, now);
-      if (exhaustedWindow(result.usage, now) !== null) {
-        void refresh();
+    if (credential === undefined) {
+      if (account.invalidKey) return true;
+    } else {
+      // Once the endpoint has timed out in this request, the next account would only wait out the same
+      // budget before reaching the same cooldown, so it goes there directly.
+      const result: UsageResult = reads.slow
+        ? { type: "unavailable" }
+        : await readUsageBounded(credential, () => {
+            reads.slow = true;
+          });
+      if (result.type === "usage") {
+        recordUsage(account, result.usage, now);
+        if (exhaustedWindow(result.usage, now) !== null) {
+          void refresh();
+          return true;
+        }
+        // Real headroom: the limit did not come from a Go window, so the response stands.
+        if (!anyWindowLimited(result.usage)) return false;
+        // A window is still flagged although its reset has passed; set the account aside like any
+        // unexplained limit rather than leaving the request on it.
+      }
+      if (result.type === "invalid-key") {
+        account.invalidKey = true;
         return true;
       }
-      // Real headroom: the limit did not come from a Go window, so the response stands.
-      if (!anyWindowLimited(result.usage)) return false;
-      // A window is still flagged although its reset has passed; set the account aside like any
-      // unexplained limit rather than leaving the request on it.
-    }
-    if (result.type === "invalid-key") {
-      account.invalidKey = true;
-      return true;
     }
     const wait = retryAfterMs(response.headers.get("retry-after"), now);
     account.cooldownUntil = now + (wait ?? deps.options.fallbackCooldownMs);
@@ -427,40 +446,70 @@ export function createSwitcher(deps: SwitcherDeps) {
     async onRequest(input: HttpRequestInput): Promise<void> {
       try {
         await api.init();
-        let account = currentAccount();
+        const tried = new Set<string>();
+        let chosen: ResolvedChoice | undefined;
 
-        if (account === undefined) {
+        if (currentAccount() === undefined) {
           await awaitStartupUsage();
-          // Another request may have picked while this one waited; reuse its choice.
-          const chosen = currentAccount();
-          if (chosen !== undefined && usableAsCurrent(chosen, deps.now())) {
-            account = chosen;
-          } else {
-            const picked = pickNext(accounts, deps.now());
-            if (picked === undefined) return;
-            await switchTo(picked, STARTUP, STARTUP);
-            account = picked;
-          }
+          chosen = await serialize(async () => {
+            // Another request may have picked while this one waited; reuse its choice.
+            const existing = currentAccount();
+            if (existing !== undefined && usableAsCurrent(existing, deps.now())) {
+              tried.add(existing.id);
+              const credential = await keyFor(existing.id);
+              if (credential !== undefined) return { account: existing, credential };
+            }
+            const next = await pickWithKey(tried);
+            if (next === undefined) return undefined;
+            if (existing === undefined) {
+              await switchTo(next.account, STARTUP, STARTUP);
+            } else {
+              const state = classify(existing, deps.now());
+              const cause = isUsable(state) ? `${existing.label} key unavailable` : causeOf(existing, state);
+              await switchTo(next.account, `switched: ${cause}`, cause);
+            }
+            return next;
+          });
         } else {
-          const now = deps.now();
-          const state = classify(account, now);
+          const initial = currentAccount()!;
+          const state = classify(initial, deps.now());
           if (isUsable(state)) {
-            currentReason = state.kind === "eligible" ? STICKY : STICKY_UNKNOWN;
-          } else {
-            const next = pickNext(accounts, now);
-            if (next === undefined) return;
-            const cause = causeOf(account, state);
-            await switchTo(next, `switched: ${cause}`, cause);
-            account = next;
+            tried.add(initial.id);
+            const credential = await keyFor(initial.id);
+            if (credential !== undefined) {
+              if (current === initial.id) {
+                currentReason = state.kind === "eligible" ? STICKY : STICKY_UNKNOWN;
+              }
+              chosen = { account: initial, credential };
+            }
+          }
+          if (chosen === undefined) {
+            chosen = await serialize(async () => {
+              const now = deps.now();
+              const active = currentAccount();
+              if (active !== undefined && !tried.has(active.id) && usableAsCurrent(active, now)) {
+                tried.add(active.id);
+                const credential = await keyFor(active.id);
+                if (credential !== undefined) return { account: active, credential };
+              }
+              const next = await pickWithKey(tried);
+              if (next === undefined) return undefined;
+              const failed = active ?? initial;
+              const failedState = classify(failed, deps.now());
+              const cause = isUsable(failedState)
+                ? `${failed.label} key unavailable`
+                : causeOf(failed, failedState);
+              await switchTo(next.account, `switched: ${cause}`, cause);
+              return next;
+            });
           }
         }
 
-        const credential = await keyFor(account.id);
-        if (credential === undefined) return;
-        const replaced = withKey(input.request, credential.key);
+        if (chosen === undefined) return;
+        const replaced = withKey(input.request, chosen.credential.key);
         requests.set(replaced, {
-          accountID: account.id,
-          tried: new Set([account.id]),
+          accountID: chosen.account.id,
+          tried,
           template: replaced.body === null ? undefined : cloneRequest(replaced),
         });
         input.request = replaced;
@@ -482,11 +531,11 @@ export function createSwitcher(deps: SwitcherDeps) {
         try {
           const base = state?.template ?? cloneRequest(input.request);
           if (base === undefined) return;
-          const tried = new Set<string>(state?.tried ?? []);
           let accountID = state?.accountID ?? current;
+          const tried = new Set<string>(state?.tried ?? (accountID === null ? [] : [accountID]));
           const reads: LimitReads = { slow: false };
 
-          for (let step = 0; step <= accounts.length; step++) {
+          for (;;) {
             if (response.status === 403) {
               if (response !== first) input.response = response;
               return;
@@ -503,36 +552,42 @@ export function createSwitcher(deps: SwitcherDeps) {
               return;
             }
 
-            const target = await serialize(async () => {
+            const chosen = await serialize(async (): Promise<ResolvedChoice | undefined> => {
               const now = deps.now();
               const active = currentAccount();
+              let activeFailed = false;
               if (
                 active !== undefined &&
                 active.id !== accountID &&
                 !tried.has(active.id) &&
                 usableAsCurrent(active, now)
               ) {
-                return active;
+                tried.add(active.id);
+                const credential = await keyFor(active.id);
+                if (credential !== undefined) return { account: active, credential };
+                activeFailed = true;
               }
-              const next = pickNext(accounts, now, tried);
+              const next = await pickWithKey(tried);
               if (next === undefined) return undefined;
-              const failed = find(accountID);
-              const cause = failed === undefined ? "limit" : causeOf(failed, classify(failed, now));
-              await switchTo(next, `switched: ${cause}`, cause);
+              const failed = activeFailed ? active : find(accountID);
+              const failedState = failed === undefined ? undefined : classify(failed, deps.now());
+              const cause =
+                failed === undefined || failedState === undefined
+                  ? "limit"
+                  : activeFailed && isUsable(failedState)
+                    ? `${failed.label} key unavailable`
+                    : causeOf(failed, failedState);
+              await switchTo(next.account, `switched: ${cause}`, cause);
               return next;
             });
-            if (target === undefined) return;
-            if (tried.has(target.id)) return;
-            tried.add(target.id);
+            if (chosen === undefined) return;
 
-            const credential = await keyFor(target.id);
-            if (credential === undefined) return;
             const template = cloneRequest(base);
             if (template === undefined) return;
             const superseded = response;
-            response = await (input.fetch ?? deps.fetch)(withKey(template, credential.key, "manual"));
+            response = await (input.fetch ?? deps.fetch)(withKey(template, chosen.credential.key, "manual"));
             if (superseded !== first) release(superseded);
-            accountID = target.id;
+            accountID = chosen.account.id;
           }
         } finally {
           requests.delete(input.request);

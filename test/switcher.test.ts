@@ -250,6 +250,32 @@ describe("choosing an account for a request", () => {
     expect(input.request.headers.get("authorization")).toBe("Bearer opencode-managed");
   });
 
+  test("skips an unresolvable candidate in onRequest without activating or notifying for it", async () => {
+    const harness = createHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: exhaustedMonthly(T0 + 20 * DAY),
+        c95: headroom(20, T0 + 5 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+    harness.setUnresolvable("c95", true);
+
+    const input = await sentWith(harness);
+
+    expect(keyOf(input.request.headers)).toBe(KEY_C99);
+    expect(harness.stored()).toBe("c99");
+    expect(harness.saved).toEqual(["c99"]);
+    expect(harness.activated).toEqual(["c99"]);
+    expect(harness.notifications).toEqual([{ label: "cooper99", reason: "cooper9 monthly limit" }]);
+    const text = await harness.switcher.status();
+    expect(text).toContain("cooper95 - invalid key");
+    expect(text).toContain("cooper99 (current) - eligible");
+  });
+
   test("a third connected account becomes a candidate after the next poll", async () => {
     const harness = createHarness({
       accounts,
@@ -752,6 +778,129 @@ describe("limits inside the response hook", () => {
     expect(harness.sent).toHaveLength(1);
     expect(harness.sent[0]?.key).toBe(KEY_C95);
     expect(input.response.status).toBe(200);
+  });
+
+  test("returns a final 200 retry intact when accounts shrink while the retry is in flight", async () => {
+    const harness = createHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: headroom(20, T0 + 3 * DAY),
+        c95: headroom(20, T0 + 5 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+      respond: async (request) => {
+        if (keyOf(request.headers) === KEY_C95) {
+          harness.setUsage("c95", exhaustedMonthly(T0 + 5 * DAY));
+          return new Response("still limited", { status: 429 });
+        }
+        harness.removeAccount("c9");
+        harness.removeAccount("c95");
+        await harness.switcher.refresh();
+        return new Response("final-ok-body", { status: 200 });
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const requestInput = await sentWith(harness);
+    harness.setUsage("c9", exhaustedMonthly(T0 + 3 * DAY));
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(await responseInput.response.text()).toBe("final-ok-body");
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95, KEY_C99]);
+  });
+
+  test("skips an unresolvable candidate in onResponse without activating or notifying for it", async () => {
+    const harness = createHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: headroom(20, T0 + 3 * DAY),
+        c95: headroom(20, T0 + 5 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const requestInput = await sentWith(harness);
+    harness.setUsage("c9", exhaustedMonthly(T0 + 20 * DAY));
+    harness.setUnresolvable("c95", true);
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C99]);
+    expect(harness.stored()).toBe("c99");
+    expect(harness.saved).toEqual(["c99"]);
+    expect(harness.activated).toEqual(["c99"]);
+    expect(harness.notifications).toEqual([{ label: "cooper99", reason: "cooper9 monthly limit" }]);
+    const text = await harness.switcher.status();
+    expect(text).toContain("cooper95 - invalid key");
+    expect(text).toContain("cooper99 (current) - eligible");
+  });
+
+  test("a response without prior onRequest does not retry the failed account when fallbackCooldownMs is 0", async () => {
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usageThrows: true,
+      options: { fallbackCooldownMs: 0 },
+    });
+    await harness.switcher.init();
+
+    const input = {
+      model: provider,
+      request: jsonRequest(),
+      response: new Response("rate limited", { status: 429 }),
+    };
+    await harness.switcher.onResponse(input);
+
+    expect(input.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.activated).toEqual(["c95"]);
+  });
+
+  test("a transient credential-store error during 429 handling cools down the failed account without marking it invalid", async () => {
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + 2 * DAY), c95: headroom(20, T0 + 5 * DAY) },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const requestInput = await sentWith(harness);
+    harness.setResolveThrowsFor("c9", true);
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("rate limited", { status: 429, headers: { "retry-after": "120" } }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 cooling down" }]);
+
+    harness.setResolveThrowsFor("c9", false);
+    const text = await harness.switcher.status();
+    expect(text).toContain(`cooper9 - cooling down until ${new Date(T0 + 2 * MINUTE).toISOString()}`);
+    expect(text).not.toContain("invalid key");
+    expect(text).toContain("cooper95 (current) - eligible");
   });
 
   test("a rejected activation still sends the retried request", async () => {
