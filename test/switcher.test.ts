@@ -790,6 +790,97 @@ describe("limits inside the response hook", () => {
 
     expect(responseInput.response).toBe(ok);
   });
+
+  test("cancels the first response body after failover succeeds, and leaves it intact when it stands", async () => {
+    const tracked = (status: number) => {
+      let cancelled = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("rate limited"));
+        },
+        cancel() {
+          cancelled++;
+        },
+      });
+      return { response: new Response(stream, { status }), cancelled: () => cancelled };
+    };
+
+    // Failover succeeds to 200: first.body must be cancelled.
+    const switched = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + DAY), c95: headroom(20, T0 + 5 * DAY) },
+    });
+    await switched.switcher.init();
+    await switched.switcher.refresh();
+    const firstSent = await sentWith(switched);
+    switched.setUsage("c9", exhaustedMonthly(T0 + DAY));
+    const firstFail = tracked(429);
+    const switchedInput = { model: provider, request: firstSent.request, response: firstFail.response };
+    await switched.switcher.onResponse(switchedInput);
+    await Promise.resolve();
+
+    expect(switchedInput.response.status).toBe(200);
+    expect(switchedInput.response).not.toBe(firstFail.response);
+    expect(firstFail.cancelled()).toBe(1);
+
+    // Every account fails: first stands and must NOT be cancelled, while discarded retry body is cancelled.
+    const retryFail = tracked(429);
+    const exhausted = createHarness({
+      accounts,
+      stored: "c9",
+      usageThrows: true,
+      respond: () => retryFail.response,
+    });
+    await exhausted.switcher.init();
+    const secondSent = await sentWith(exhausted);
+    const standing = tracked(429);
+    const exhaustedInput = { model: provider, request: secondSent.request, response: standing.response };
+    await exhausted.switcher.onResponse(exhaustedInput);
+    await Promise.resolve();
+
+    expect(exhaustedInput.response).toBe(standing.response);
+    expect(standing.cancelled()).toBe(0);
+    expect(retryFail.cancelled()).toBe(1);
+    void standing.response.body?.cancel();
+  });
+
+  test("cancels the cloned request template body on a 200 OK response", async () => {
+    const harness = createHarness({ accounts, stored: "c9" });
+    await harness.switcher.init();
+
+    let cancelled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"hello":"world"}'));
+      },
+      cancel() {
+        cancelled++;
+      },
+    });
+    const original = new Request("https://opencode.ai/zen/go/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer opencode-managed" },
+      body: stream,
+    });
+    const requestInput = { model: provider, request: original };
+    await harness.switcher.onRequest(requestInput);
+
+    // Cancel both the caller's original request and the outgoing sent request; the underlying
+    // stream stays open until the switcher's cloned template branch is also cancelled.
+    void original.body?.cancel();
+    void requestInput.request.body?.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(cancelled).toBe(0);
+
+    await harness.switcher.onResponse({
+      model: provider,
+      request: requestInput.request,
+      response: new Response("ok", { status: 200 }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(cancelled).toBe(1);
+  });
 });
 
 describe("the current account and explicit selection", () => {

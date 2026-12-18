@@ -247,9 +247,13 @@ export function createSwitcher(deps: SwitcherDeps) {
     await ignoreFailure(() => deps.notify({ label: account.label, reason: cause }));
   }
 
-  /** Frees the body of a retry response nobody will read. */
-  function release(response: Response): void {
-    void response.body?.cancel().catch(() => undefined);
+  /** Frees a response or request body nobody will read. */
+  function release(target: { readonly body: ReadableStream | null } | undefined): void {
+    try {
+      void target?.body?.cancel().catch(() => undefined);
+    } catch {
+      return;
+    }
   }
 
   function markInvalid(id: string | null): void {
@@ -469,18 +473,32 @@ export function createSwitcher(deps: SwitcherDeps) {
       }
     },
 
+    /** Drops recorded state for a request that never reached `onResponse`, freeing any cloned body. */
+    releaseRequest(request: Request): void {
+      const state = requests.get(request);
+      if (state === undefined) return;
+      requests.delete(request);
+      release(state.template);
+    },
+
     /**
      * Retries a limit or auth failure with the next account inside the same hook call. The first
      * response stands when no account is left to try.
      */
     async onResponse(input: HttpResponseInput): Promise<void> {
       const first = input.response;
+      if (first.status !== 401 && first.status !== 402 && first.status !== 429) {
+        api.releaseRequest(input.request);
+        return;
+      }
       let response = first;
+      let base: Request | undefined;
+      let state: RequestState | undefined;
       try {
-        await api.init();
-        const state = requests.get(input.request);
+        state = requests.get(input.request);
         try {
-          const base = state?.template ?? cloneRequest(input.request);
+          await api.init();
+          base = state?.template ?? cloneRequest(input.request);
           if (base === undefined) return;
           const tried = new Set<string>(state?.tried ?? []);
           let accountID = state?.accountID ?? current;
@@ -536,6 +554,8 @@ export function createSwitcher(deps: SwitcherDeps) {
           }
         } finally {
           requests.delete(input.request);
+          release(base ?? state?.template);
+          if (input.response !== first) release(first);
           if (response !== first && input.response !== response) release(response);
         }
       } catch {

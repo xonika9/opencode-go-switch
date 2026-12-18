@@ -52,10 +52,14 @@ async function saveCurrent(accountID: string): Promise<void> {
 
 /** Pi's own provider with the switching transport underneath; catalog, protocols, and auth stay Pi's. */
 function wrapProvider(original: Provider, switcher: Switcher): OwnedProvider {
+  const defaultFetch = createSwitchingFetch(switcher, PROVIDER_ID, send);
   const transport = <T extends { fetch?: typeof globalThis.fetch } | undefined>(options: T): T => {
     const custom = options?.fetch;
-    const base = custom === undefined ? send : (request: Request) => custom(request);
-    return { ...options, fetch: createSwitchingFetch(switcher, PROVIDER_ID, base) } as T;
+    const fetch =
+      custom === undefined
+        ? defaultFetch
+        : createSwitchingFetch(switcher, PROVIDER_ID, (request: Request) => custom(request));
+    return { ...options, fetch } as T;
   };
   const { apiKey } = original.auth;
   return {
