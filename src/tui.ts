@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui";
 import { Contract } from "./rpc.ts";
+import { formatSwitchNotice } from "./status.ts";
 
 export default Plugin.define({
   id: "opencode-go-switch-tui",
@@ -10,7 +11,7 @@ export default Plugin.define({
         try {
           context.ui.toast.show({
             title: "Go Switch",
-            message: `Now using ${event.data.label} (${event.data.reason})`,
+            message: formatSwitchNotice(String(event.data.label), String(event.data.reason)),
             variant: "info",
           });
         } catch {

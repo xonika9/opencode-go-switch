@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Added
+
+- Tab-completion of connected account labels (with their current state) for `/go-accounts` in Pi.
+- Tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on the Pi `go_accounts` tool.
+
+### Changed
+
+- In Pi, inactive sessions now report the specific reason Go Switch is off (another extension's native provider, a custom provider configuration such as `models.json`, a missing `opencode-go` provider, or an unstarted session), and `/go-accounts` notifies with `"warning"` severity when inactive or when a selection is refused.
+
 ### Fixed
 
 - Usage window `resetsAt` values that are zero, negative, outside the valid `Date` range, or non-ISO strings now degrade to an unknown reset time instead of crashing status formatting or clearing a rate-limited window early.

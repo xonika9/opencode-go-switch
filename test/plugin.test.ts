@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Contract } from "../src/rpc.ts";
 import { readOptions } from "../src/server.ts";
+import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION } from "../src/status.ts";
 
 const KEY_NINE = "fake-key-cooper9-9f8e7d";
 const KEY_NINETY_FIVE = "fake-key-cooper95-1a2b3c";
@@ -226,6 +227,7 @@ describe("server plugin wiring", () => {
 
     const tool = fake.tool();
     expect(tool.name).toBe("go_accounts");
+    expect(tool.description).toBe(GO_ACCOUNTS_TOOL_DESCRIPTION);
     expect(tool.description).toContain("5h");
     expect(tool.description).toContain("weekly");
     expect(tool.description).toContain("monthly");
@@ -582,7 +584,7 @@ describe("TUI plugin", () => {
     expect(toasts).toHaveLength(1);
     expect(toasts[0]).toEqual({
       title: "Go Switch",
-      message: "Now using cooper95 (cooper9 monthly limit)",
+      message: formatSwitchNotice("cooper95", "cooper9 monthly limit"),
       variant: "info",
     });
     expect(JSON.stringify(toasts)).not.toContain("fake-key");
