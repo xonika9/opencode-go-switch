@@ -1011,6 +1011,122 @@ describe("status text", () => {
     expect(await harness.switcher.status()).toContain("monthly 42%");
   });
 
+  test("polls a newly added account immediately on status from 0 or 1 fresh account", async () => {
+    const empty = createHarness({ accounts: [], options: { pollIntervalMs: 5 * MINUTE } });
+    await empty.switcher.init();
+    await empty.switcher.refresh();
+    empty.addAccount({ id: "c9", label: "cooper9", key: KEY_C9 });
+    empty.setUsage("c9", headroom(35, T0 + 5 * DAY));
+
+    const fromZero = await empty.switcher.status();
+    expect(fromZero).toContain("cooper9 - eligible");
+    expect(fromZero).toContain("monthly 35%");
+    expect(fromZero).not.toContain("usage unknown");
+
+    const oneFresh = createHarness({
+      accounts: [accounts[0]!],
+      usage: { c9: headroom(12, T0 + 5 * DAY) },
+      options: { pollIntervalMs: 5 * MINUTE },
+    });
+    await oneFresh.switcher.init();
+    await oneFresh.switcher.refresh();
+    oneFresh.addAccount({ id: "c95", label: "cooper95", key: KEY_C95 });
+    oneFresh.setUsage("c95", headroom(64, T0 + 10 * DAY));
+
+    const fromOne = await oneFresh.switcher.status();
+    expect(fromOne).toContain("cooper95 - eligible");
+    expect(fromOne).toContain("monthly 64%");
+    expect(fromOne).not.toContain("usage unknown");
+  });
+
+  test("retries immediately on status after an unavailable startup poll recovers", async () => {
+    const harness = createHarness({
+      accounts: [accounts[0]!],
+      usage: { c9: { type: "unavailable" } },
+      options: { pollIntervalMs: 5 * MINUTE },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+    expect(await harness.switcher.status()).toContain("cooper9 - usage unknown");
+
+    harness.setNow(T0 + 5_000);
+    harness.setUsage("c9", headroom(25, T0 + 10 * DAY));
+    const text = await harness.switcher.status();
+    expect(text).toContain("cooper9 - eligible");
+    expect(text).toContain("monthly 25%");
+    expect(text).not.toContain("usage unknown");
+  });
+
+  test("refreshes on status after a backward clock jump, elapsed reset, or fixed invalid key", async () => {
+    const clockJump = createHarness({
+      accounts: [accounts[0]!],
+      usage: { c9: headroom(10, T0 + 10 * DAY) },
+      options: { pollIntervalMs: 5 * MINUTE },
+    });
+    await clockJump.switcher.init();
+    await clockJump.switcher.refresh();
+    clockJump.setNow(T0 - 5_000);
+    clockJump.setUsage("c9", headroom(77, T0 + 10 * DAY));
+    expect(await clockJump.switcher.status()).toContain("monthly 77%");
+
+    const resetElapsed = createHarness({
+      accounts: [accounts[0]!],
+      usage: { c9: { type: "usage", usage: usage({ rolling: win(100, T0 + 10_000) }) } },
+      options: { pollIntervalMs: 5 * MINUTE },
+    });
+    await resetElapsed.switcher.init();
+    await resetElapsed.switcher.refresh();
+    resetElapsed.reads.length = 0;
+
+    resetElapsed.setNow(T0 + 5_000);
+    expect(await resetElapsed.switcher.status()).toContain("cooper9 - exhausted: 5h");
+    expect(resetElapsed.reads).toEqual([]);
+
+    resetElapsed.setNow(T0 + 10_000);
+    resetElapsed.setUsage("c9", headroom(15, T0 + 10 * DAY));
+    const afterReset = await resetElapsed.switcher.status();
+    expect(afterReset).toContain("cooper9 - eligible");
+    expect(afterReset).toContain("monthly 15%");
+    expect(resetElapsed.reads).toEqual(["c9"]);
+
+    const recoveredKey = createHarness({
+      accounts,
+      stored: "c95",
+      usage: { c9: { type: "invalid-key" }, c95: headroom(20, T0 + 10 * DAY) },
+      options: { pollIntervalMs: 5 * MINUTE },
+    });
+    await recoveredKey.switcher.init();
+    await recoveredKey.switcher.refresh();
+    expect(await recoveredKey.switcher.status()).toContain("cooper9 - invalid key");
+
+    recoveredKey.setNow(T0 + 5_000);
+    recoveredKey.setUsage("c9", headroom(30, T0 + 10 * DAY));
+    const afterFix = await recoveredKey.switcher.status();
+    expect(afterFix).toContain("cooper9 - eligible");
+    expect(afterFix).toContain("monthly 30%");
+    expect(afterFix).not.toContain("invalid key");
+  });
+
+  test("disabled accounts do not trigger a staleness refresh on status", async () => {
+    const harness = createHarness({
+      accounts: [
+        { id: "c9", label: "cooper9", key: KEY_C9, disabled: true },
+        { id: "c95", label: "cooper95", key: KEY_C95 },
+      ],
+      usage: { c9: { type: "unavailable" }, c95: headroom(20, T0 + 10 * DAY) },
+      options: { pollIntervalMs: 5 * MINUTE },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+    harness.reads.length = 0;
+
+    harness.setNow(T0 + 5_000);
+    const text = await harness.switcher.status();
+    expect(text).toContain("cooper9 - disabled");
+    expect(text).toContain("cooper95 - eligible");
+    expect(harness.reads).toEqual([]);
+  });
+
   test("an empty account list produces a helpful status", async () => {
     const harness = createHarness({ accounts: [] });
     await harness.switcher.init();
@@ -1157,6 +1273,7 @@ describe("polling and startup reliability", () => {
     const slowRefresh = harness.switcher.refresh();
     await started;
 
+    harness.setUsage("c9", { type: "invalid-key" });
     const requestInput = await sentWith(harness);
     const responseInput = {
       model: provider,
@@ -1181,6 +1298,7 @@ describe("polling and startup reliability", () => {
     expect(keyOf(next.request.headers)).not.toBe(KEY_C9);
 
     // A new poll started after the 401 still reflects a key that became valid again.
+    harness.setUsage("c9", staleHeadroom);
     await harness.switcher.refresh();
     expect(await harness.switcher.status()).toContain("cooper9 - eligible");
   });

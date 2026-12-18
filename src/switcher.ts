@@ -7,6 +7,7 @@ import {
   isUsable,
   pickNext,
   usableAsCurrent,
+  WINDOWS,
 } from "./select.ts";
 import { formatAmbiguousLabel, formatRefusal, formatStatus, formatUnknownLabel } from "./status.ts";
 import type { LastSwitch } from "./status.ts";
@@ -121,6 +122,7 @@ export function createSwitcher(deps: SwitcherDeps) {
   let startupWaitDone = false;
   let timer: IntervalHandle | null = null;
   let polling: Promise<void> | null = null;
+  let pollingIDs: ReadonlySet<string> | null = null;
   let deciding: Promise<unknown> = Promise.resolve();
   let starting: Promise<void> | null = null;
   let syncEpoch = 0;
@@ -190,6 +192,7 @@ export function createSwitcher(deps: SwitcherDeps) {
     }
     const now = deps.now();
     const snapshot = accounts.filter((account) => !account.disabled);
+    pollingIDs = new Set(snapshot.map((account) => account.id));
     await Promise.all(
       snapshot.map(async (account) => {
         const revision = revisionOf(account);
@@ -224,8 +227,6 @@ export function createSwitcher(deps: SwitcherDeps) {
           account.invalidKey = true;
           account.checkedAt = now;
           bumpRevision(account);
-        } else {
-          account.checkedAt = now;
         }
       }),
     );
@@ -234,6 +235,7 @@ export function createSwitcher(deps: SwitcherDeps) {
   function refresh(skipSync = false): Promise<void> {
     polling ??= pollOnce(skipSync).finally(() => {
       polling = null;
+      pollingIDs = null;
     });
     return polling;
   }
@@ -390,15 +392,31 @@ export function createSwitcher(deps: SwitcherDeps) {
     return true;
   }
 
-  async function refreshIfStale(): Promise<boolean> {
+  function isStale(account: Account, now: number): boolean {
+    if (account.disabled) return false;
+    if (account.checkedAt === null) return true;
+    if (now < account.checkedAt) return true;
+    if (now - account.checkedAt >= deps.options.pollIntervalMs) return true;
+    if (account.invalidKey) return true;
+    if (account.usage === null) return false;
+    const checkedAt = account.checkedAt;
+    const usage = account.usage;
+    return WINDOWS.some((spec) => {
+      const window = usage[spec.key];
+      return window.limited && window.resetsAt !== null && checkedAt < window.resetsAt && now >= window.resetsAt;
+    });
+  }
+
+  async function refreshIfStale(skipSync = false): Promise<boolean> {
     const now = deps.now();
-    const stale = accounts.some(
-      (account) =>
-        !account.disabled &&
-        (account.checkedAt === null || now - account.checkedAt >= deps.options.pollIntervalMs),
-    );
-    if (!stale) return false;
-    await refresh();
+    if (!accounts.some((account) => isStale(account, now))) return false;
+    const missingFromInFlight =
+      polling !== null &&
+      accounts.some((account) => !account.disabled && !pollingIDs?.has(account.id));
+    await refresh(skipSync);
+    if (missingFromInFlight && accounts.some((account) => isStale(account, deps.now()))) {
+      await refresh(skipSync);
+    }
     return true;
   }
 
@@ -483,9 +501,14 @@ export function createSwitcher(deps: SwitcherDeps) {
     /** Text for the `go_accounts` tool; with `label`, makes that account current first. */
     async status(label?: string): Promise<string> {
       await api.init();
-      if (!(await refreshIfStale())) {
-        await syncAccounts().catch(() => undefined);
+      let synced = false;
+      try {
+        await syncAccounts();
+        synced = true;
+      } catch {
+        synced = false;
       }
+      await refreshIfStale(synced);
 
       const wanted = label?.trim();
       const refusal = wanted === undefined || wanted === "" ? null : await selectByLabel(wanted);

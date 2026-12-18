@@ -17,6 +17,7 @@ All notable changes to this project are documented in this file. The format is b
 - A transient failure loading accounts during startup now retries full initialization on the next call (restoring the persisted current account instead of caching an empty startup state), and healthy startup no longer loads accounts twice back to back.
 - Concurrent account syncs now ignore out-of-order snapshots and deduplicate accounts by ID.
 - Usage polls now bound account-list and credential-resolution waits with `usageTimeoutMs` so a stalled lookup cannot wedge future refreshes, skip disabled accounts, and wait for a stalled startup poll at most once per startup wave.
+- `go_accounts` now syncs connected accounts before checking staleness, stops treating unavailable usage polls as fresh, and refreshes accounts after backward clock jumps, elapsed window resets, or invalid-key recovery.
 
 ## 26.11.2201 - 2026-11-22
 
