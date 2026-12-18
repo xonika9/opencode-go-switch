@@ -90,11 +90,14 @@ export interface Harness {
   readonly saved: string[];
   /** Account ids whose usage was read, in order. */
   readonly reads: string[];
+  /** Number of times `loadAccounts` was called. */
+  loadCount(): number;
   stored(): string | undefined;
   setUsage(accountID: string, result: UsageResult): void;
   setNow(value: number): void;
   now(): number;
   addAccount(account: FakeAccount): void;
+  removeAccount(accountID: string): void;
 }
 
 export function createHarness(input: HarnessOptions): Harness {
@@ -106,6 +109,7 @@ export function createHarness(input: HarnessOptions): Harness {
   const notifications: Notification[] = [];
   const saved: string[] = [];
   const reads: string[] = [];
+  let loads = 0;
   let stored: string | undefined = input.stored;
   let now = T0;
 
@@ -123,12 +127,14 @@ export function createHarness(input: HarnessOptions): Harness {
       connectHint: "Connect one in the test host.",
       ...input.options,
     },
-    loadAccounts: async () =>
-      accounts.map((account) => ({
+    loadAccounts: async () => {
+      loads++;
+      return accounts.map((account) => ({
         id: account.id,
         label: account.label,
         disabled: account.disabled === true,
-      })),
+      }));
+    },
     resolveKey: async (accountID) => {
       if (input.resolveThrows === true) throw new Error("credential store exploded");
       if (input.unresolvable?.includes(accountID) === true) return undefined;
@@ -181,6 +187,7 @@ export function createHarness(input: HarnessOptions): Harness {
     notifications,
     saved,
     reads,
+    loadCount: () => loads,
     stored: () => stored,
     setUsage: (accountID, result) => usageResults.set(accountID, result),
     setNow: (value) => {
@@ -190,6 +197,11 @@ export function createHarness(input: HarnessOptions): Harness {
     addAccount: (account) => {
       accounts.push({ ...account });
       keys.set(account.id, account.key);
+    },
+    removeAccount: (accountID) => {
+      const index = accounts.findIndex((account) => account.id === accountID);
+      if (index !== -1) accounts.splice(index, 1);
+      keys.delete(accountID);
     },
   };
 }

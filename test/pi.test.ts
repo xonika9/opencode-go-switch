@@ -259,6 +259,39 @@ describe("accounts", () => {
     expect(sent.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${KEY_TWO}`]);
   });
 
+  test("a newly logged-in account is discovered on exhaustion without calling /go-accounts", async () => {
+    const limited = new Set<string>();
+    const sent = fakeGo(limited);
+    const { runtime, registry, notifications } = await startedWith({ [GO]: credential(KEY_ONE, "one") });
+
+    // Establish `one` as current, then exhaust it.
+    await ask(registry);
+    limited.add(KEY_ONE);
+    const failed = await ask(registry);
+    expect(failed.stopReason).toBe("error");
+    expect(failed.errorMessage).toContain("Monthly usage limit reached");
+    expect(sent.map((request) => request.headers.get("authorization"))).toEqual([
+      `Bearer ${KEY_ONE}`,
+      `Bearer ${KEY_ONE}`,
+    ]);
+
+    // Connect a second account without invoking /go-accounts or go_accounts.
+    const answers: Record<string, string> = { text: "two", secret: KEY_TWO };
+    await runtime.login(SECOND, "api_key", {
+      prompt: async (prompt: AuthPrompt) => answers[prompt.type] ?? "",
+      notify: () => undefined,
+    });
+
+    const recovered = await ask(registry);
+    expect(recovered.errorMessage ?? "").not.toContain("Monthly usage limit reached");
+    expect(sent.map((request) => request.headers.get("authorization"))).toEqual([
+      `Bearer ${KEY_ONE}`,
+      `Bearer ${KEY_ONE}`,
+      `Bearer ${KEY_TWO}`,
+    ]);
+    expect(notifications.at(-1)).toBe("Now using two (one monthly limit)");
+  });
+
   test("an account behind a gap in the slots is still connected", async () => {
     fakeGo(new Set());
     const { command } = await startedWith({
