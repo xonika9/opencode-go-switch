@@ -1,5 +1,6 @@
 import type { ApiKeyAuth, AuthResult, Provider } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { normalizeKey, sanitizeLabel } from "./switcher.ts";
 import type { AccountInfo } from "./types.ts";
 
 export const PROVIDER_ID = "opencode-go";
@@ -25,13 +26,20 @@ export function withNamedLogin(auth: ApiKeyAuth): ApiKeyAuth {
     ...auth,
     async login(interaction) {
       interaction.signal?.throwIfAborted();
-      const label = (
-        await interaction.prompt({ type: "text", message: "Account name (shown in /go-accounts)" })
-      ).trim();
+      const rawLabel = await interaction.prompt({
+        type: "text",
+        message: "Account name (shown in /go-accounts)",
+      });
       interaction.signal?.throwIfAborted();
-      const key = (await interaction.prompt({ type: "secret", message: "OpenCode Go API key" })).trim();
+      const rawKey = await interaction.prompt({ type: "secret", message: "OpenCode Go API key" });
       interaction.signal?.throwIfAborted();
-      if (key === "") throw new Error("No API key entered");
+      if (rawKey.trim() === "") throw new Error("No API key entered");
+      const key = normalizeKey(rawKey);
+      if (key === undefined) throw new Error("API key contains invalid characters");
+      const label = sanitizeLabel(rawLabel);
+      if ((label !== "" && (label === key || label.includes(key))) || rawLabel.includes(key)) {
+        throw new Error("Account name must not contain the API key");
+      }
       return label === ""
         ? { type: "api_key", key }
         : { type: "api_key", key, env: { [LABEL_ENV]: label } };
@@ -138,7 +146,7 @@ export function createPiAccounts(registry: Registry) {
             labels.delete(id);
             return undefined;
           }
-          const raw = auth.env?.[LABEL_ENV]?.trim() ?? "";
+          const raw = sanitizeLabel(auth.env?.[LABEL_ENV] ?? "");
           const label = raw === "" ? id : raw;
           labels.set(id, label);
           return { id, label, disabled: false };
@@ -148,7 +156,8 @@ export function createPiAccounts(registry: Registry) {
     },
 
     async resolve(id: string): Promise<{ key: string } | undefined> {
-      const key = (await registry.getProviderAuth(id))?.auth.apiKey;
+      const raw = (await registry.getProviderAuth(id))?.auth.apiKey;
+      const key = raw === undefined ? undefined : normalizeKey(raw);
       return key === undefined ? undefined : { key };
     },
 

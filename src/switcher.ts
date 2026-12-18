@@ -98,6 +98,44 @@ function startupReason(account: Account, now: number): string {
 const KEY_HEADERS = ["x-api-key", "x-goog-api-key"] as const;
 const ORG_HEADER = "x-opencode-org-id";
 
+/** ASCII control chars and non-Latin-1 chars that Fetch rejects in HTTP headers. */
+const INVALID_KEY_CHARS = /[\x00-\x1f\x7f]|[^\x00-\xff]/;
+
+/** ANSI escape sequences (CSI, OSC, and 2-byte ESC) that could spoof terminal output. */
+const ANSI_ESCAPE =
+  /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|\x9b[0-?]*[ -/]*[@-~]/g;
+
+/** Remaining control characters outside normal whitespace. */
+const CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+
+/** Trims a resolved API key and rejects empty or control-character values without echoing them. */
+export function normalizeKey(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (trimmed === "" || INVALID_KEY_CHARS.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/** Strips ANSI escapes and control characters and collapses whitespace into a single line. */
+export function sanitizeLabel(raw: string): string {
+  return raw
+    .replace(ANSI_ESCAPE, "")
+    .replace(CONTROL_CHARS, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeCredential(credential: UsageCredential | undefined): UsageCredential | undefined {
+  if (credential === undefined) return undefined;
+  const key = normalizeKey(credential.key);
+  if (key === undefined) return undefined;
+  return key === credential.key ? credential : { ...credential, key };
+}
+
+function accountLabel(info: AccountInfo): string {
+  const label = sanitizeLabel(info.label);
+  return label === "" ? sanitizeLabel(info.id) || info.id : label;
+}
+
 function validOrgID(credential: UsageCredential): string | null {
   const raw = credential.metadata?.orgID;
   if (typeof raw !== "string") return null;
@@ -213,17 +251,18 @@ export function createSwitcher(deps: SwitcherDeps) {
     const previous = new Map(accounts.map((account) => [account.id, account] as const));
     const next = new Map<string, Account>();
     for (const info of infos) {
+      const label = accountLabel(info);
       const existing = next.get(info.id);
       if (existing !== undefined) {
-        existing.label = info.label;
+        existing.label = label;
         existing.disabled = info.disabled;
         continue;
       }
       const before = previous.get(info.id);
       if (before === undefined) {
-        next.set(info.id, createAccount(info));
+        next.set(info.id, createAccount({ ...info, label }));
       } else {
-        before.label = info.label;
+        before.label = label;
         before.disabled = info.disabled;
         next.set(info.id, before);
       }
@@ -262,13 +301,13 @@ export function createSwitcher(deps: SwitcherDeps) {
           (): KeyOutcome => ({ ok: false }),
         );
         if (!resolved.ok) return;
-        const credential = resolved.credential;
-        if (credential === undefined || credential.key === "") {
+        const normalized = normalizeCredential(resolved.credential);
+        if (normalized === undefined) {
           keyDigests.set(account.id, null);
           markInvalid(account.id);
           return;
         }
-        if (syncKeyDigest(account, keyDigest(credential.key))) rotated = true;
+        if (syncKeyDigest(account, keyDigest(normalized.key))) rotated = true;
       }),
     );
     return rotated;
@@ -307,21 +346,21 @@ export function createSwitcher(deps: SwitcherDeps) {
           (): KeyOutcome => ({ ok: false }),
         );
         if (!resolved.ok) return;
-        const credential = resolved.credential;
-        if (credential === undefined || credential.key === "") {
+        const normalized = normalizeCredential(resolved.credential);
+        if (normalized === undefined) {
           if (revisionOf(account) !== revision) return;
           keyDigests.set(account.id, null);
           markInvalid(account.id);
           account.checkedAt = now;
           return;
         }
-        const digest = keyDigest(credential.key);
+        const digest = keyDigest(normalized.key);
         syncKeyDigest(account, digest);
         // Re-snapshot revision after any rotation reset so this poll does not discard its own fresh read.
         revision = revisionOf(account);
         let result: UsageResult;
         try {
-          result = await deps.readUsage(credential);
+          result = await deps.readUsage(normalized);
         } catch {
           result = { type: "unavailable" };
         }
@@ -470,13 +509,14 @@ export function createSwitcher(deps: SwitcherDeps) {
       return undefined;
     }
     const account = find(id);
-    if (credential === undefined || credential.key === "") {
+    const normalized = normalizeCredential(credential);
+    if (normalized === undefined) {
       if (account !== undefined) keyDigests.set(account.id, null);
       markInvalid(id);
       return undefined;
     }
-    if (account !== undefined) syncKeyDigest(account, keyDigest(credential.key));
-    return credential;
+    if (account !== undefined) syncKeyDigest(account, keyDigest(normalized.key));
+    return normalized;
   }
 
   interface ResolvedChoice {
@@ -709,7 +749,7 @@ export function createSwitcher(deps: SwitcherDeps) {
       await detectKeyRotations();
       await refreshIfStale(synced);
 
-      const wanted = label?.trim();
+      const wanted = label === undefined ? undefined : sanitizeLabel(label);
       const refusal = wanted === undefined || wanted === "" ? null : await selectByLabel(wanted);
       const text = statusText();
       return refusal === null ? text : `${refusal}\n\n${text}`;

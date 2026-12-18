@@ -8,7 +8,7 @@ import {
   VERSION,
 } from "./defaults.ts";
 import { Contract } from "./rpc.ts";
-import { createSwitcher } from "./switcher.ts";
+import { createSwitcher, sanitizeLabel } from "./switcher.ts";
 import type { SwitcherOptions } from "./switcher.ts";
 import type { AccountInfo } from "./types.ts";
 import { DEFAULT_USAGE_URL, fetchUsage } from "./usage.ts";
@@ -73,7 +73,7 @@ export default Plugin.define({
         for (const connection of result.data.connections) {
           if (connection.type !== "credential" || connection.method !== "key") continue;
           next.set(connection.id, connection);
-          const label = typeof connection.label === "string" ? connection.label.trim() : "";
+          const label = typeof connection.label === "string" ? sanitizeLabel(connection.label) : "";
           infos.push({
             id: connection.id,
             label: label === "" ? connection.id : label,
