@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { Api, ApiKeyCredential, AuthPrompt, Model, Provider } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { createSwitchingFetch } from "../src/fetch.ts";
 import { createPiAccounts } from "../src/pi-accounts.ts";
 import goSwitch from "../src/pi.ts";
+import { createHarness } from "./support.ts";
 
 /*
  * The registry, the provider, and the protocol adapters are Pi's own; only the extension host around
@@ -337,6 +339,53 @@ describe("requests", () => {
     expect(usageSignals[0]?.aborted).toBe(true);
     expect(sent.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${KEY_ONE}`]);
     expect(notifications).toEqual([]);
+  });
+
+  test("cancels the cloned request template body when base fetch throws in createSwitchingFetch", async () => {
+    const harness = createHarness({
+      accounts: [{ id: GO, label: "one", key: KEY_ONE }],
+      stored: GO,
+    });
+    await harness.switcher.init();
+
+    let cancelled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"hello":"world"}'));
+      },
+      cancel() {
+        cancelled++;
+      },
+    });
+    const request = new Request("https://opencode.ai/zen/go/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer orig" },
+      body: stream,
+    });
+    const switchingFetch = createSwitchingFetch(harness.switcher, GO, async (sent) => {
+      void sent.body?.cancel();
+      throw new Error("transport aborted");
+    });
+
+    await expect(switchingFetch(request)).rejects.toThrow("transport aborted");
+    void request.body?.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(cancelled).toBe(1);
+  });
+
+  test("reuses a Request input without re-wrapping when init is undefined", async () => {
+    const harness = createHarness({ accounts: [] });
+    await harness.switcher.init();
+
+    const request = new Request("https://opencode.ai/zen/go/v1/messages", { method: "POST", body: "{}" });
+    let received: Request | undefined;
+    const switchingFetch = createSwitchingFetch(harness.switcher, GO, async (sent) => {
+      received = sent;
+      return new Response("ok", { status: 200 });
+    });
+
+    await switchingFetch(request);
+    expect(received).toBe(request);
   });
 });
 
