@@ -75,8 +75,8 @@ interface Sent {
   readonly body: string;
 }
 
-/** The Go endpoint: usage for every key, and a 429 for keys whose monthly window is out. */
-function fakeGo(limited: Set<string>): Sent[] {
+/** The Go endpoint: usage for every key, 401 for invalid keys, and 429 for exhausted keys. */
+function fakeGo(limited: Set<string>, invalid: Set<string> = new Set()): Sent[] {
   const sent: Sent[] = [];
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const request = new Request(input, init);
@@ -87,6 +87,7 @@ function fakeGo(limited: Set<string>): Sent[] {
       request.headers.get("x-api-key") ??
       (request.headers.get("authorization") ?? "").replace("Bearer ", "");
     if (url.pathname.endsWith("/usage")) {
+      if (invalid.has(key)) return new Response("unauthorized", { status: 401 });
       const open = { status: "ok", percent: 10, resetsAt: "2099-01-01T00:00:00.000Z" };
       // The first account resets sooner, so it is the one a fresh start chooses.
       const resetsAt = key === KEY_ONE ? "2098-01-01T00:00:00.000Z" : "2099-01-01T00:00:00.000Z";
@@ -96,6 +97,7 @@ function fakeGo(limited: Set<string>): Sent[] {
       return Response.json({ usage: { rolling: open, weekly: open, monthly } });
     }
     sent.push({ path: url.pathname, headers: request.headers, body: await request.text() });
+    if (invalid.has(key)) return new Response("unauthorized", { status: 401 });
     return limited.has(key)
       ? new Response(LIMIT, { status: 429, headers: { "content-type": "application/json" } })
       : new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
@@ -494,6 +496,76 @@ describe("accounts", () => {
     expect(text).not.toContain("blank");
     expect(await registry.getProviderAuth(SECOND)).toBeUndefined();
     expect(await registry.getProviderAuth("opencode-go-3")).toBeUndefined();
+  });
+
+  test("re-logging into an invalid or exhausted slot clears prior state so it is chosen over unrotated blocked accounts", async () => {
+    const THIRD = "opencode-go-3";
+    const KEY_THREE = "fake-key-three-7c8d9e";
+    const KEY_TWO_ROTATED = "fake-key-two-rotated-5e6f7a";
+    const limited = new Set<string>([KEY_THREE]);
+    const invalid = new Set<string>([KEY_TWO]);
+    const sent = fakeGo(limited, invalid);
+    const { runtime, registry, notifications, command, tool } = await startedWith({
+      [GO]: credential(KEY_ONE, "one"),
+      [SECOND]: credential(KEY_TWO, "two"),
+      [THIRD]: credential(KEY_THREE, "three"),
+    });
+
+    const before = await command();
+    expect(before).toContain("two - invalid key");
+    expect(before).toContain("three - exhausted: monthly");
+    expect(await tool({ select: "two" })).toContain('Refused: "two" has an invalid key');
+
+    // Rotate opencode-go-2 via /login; opencode-go-3 stays exhausted.
+    const answers: Record<string, string> = { text: "two", secret: KEY_TWO_ROTATED };
+    await runtime.login(SECOND, "api_key", {
+      prompt: async (prompt: AuthPrompt) => answers[prompt.type] ?? "",
+      notify: () => undefined,
+    });
+
+    // When account one hits a limit, the rotated slot is chosen and the unrotated exhausted slot is not.
+    limited.add(KEY_ONE);
+    await ask(registry);
+
+    expect(sent.map((request) => request.headers.get("authorization"))).toEqual([
+      `Bearer ${KEY_ONE}`,
+      `Bearer ${KEY_TWO_ROTATED}`,
+    ]);
+    const after = await tool();
+    expect(after).toContain("two (current)");
+    expect(after).toContain("three - exhausted: monthly");
+    expect(await tool({ select: "three" })).toContain('Refused: "three" is exhausted');
+
+    const stored = await readFile(join(agentDir, "opencode-go-switch.json"), "utf8");
+    const surfaces = [after, JSON.stringify(notifications), stored];
+    for (const surface of surfaces) {
+      for (const key of [KEY_ONE, KEY_TWO, KEY_THREE, KEY_TWO_ROTATED]) {
+        expect(surface).not.toContain(key);
+      }
+      expect(surface).not.toMatch(/\b[0-9a-f]{64}\b/i);
+    }
+  });
+
+  test("re-logging into an exhausted slot makes it immediately selectable via go_accounts", async () => {
+    const KEY_TWO_ROTATED = "fake-key-two-rotated-3b4c5d";
+    const limited = new Set<string>([KEY_TWO]);
+    const sent = fakeGo(limited);
+    const { runtime, registry, command, tool } = await startedWith(BOTH);
+
+    await command();
+    expect(await tool({ select: "two" })).toContain('Refused: "two" is exhausted');
+
+    const answers: Record<string, string> = { text: "two", secret: KEY_TWO_ROTATED };
+    await runtime.login(SECOND, "api_key", {
+      prompt: async (prompt: AuthPrompt) => answers[prompt.type] ?? "",
+      notify: () => undefined,
+    });
+
+    const selected = await tool({ select: "two" });
+    expect(selected).toContain("current: two - explicitly selected");
+    expect(selected).toContain("two (current) - eligible");
+    await ask(registry);
+    expect(sent.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${KEY_TWO_ROTATED}`]);
   });
 });
 

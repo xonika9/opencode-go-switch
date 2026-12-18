@@ -1,7 +1,7 @@
 import { createSwitcher } from "../src/switcher.ts";
 import type { Switcher, SwitcherOptions } from "../src/switcher.ts";
 import type { AccountInfo, Usage, UsageWindow } from "../src/types.ts";
-import type { UsageCredential, UsageResult } from "../src/usage.ts";
+import type { CredentialMetadata, UsageCredential, UsageResult } from "../src/usage.ts";
 
 export const T0 = Date.parse("2026-11-18T12:00:00.000Z");
 export const MINUTE = 60_000;
@@ -49,12 +49,14 @@ export interface FakeAccount {
   readonly label: string;
   readonly key: string;
   readonly disabled?: boolean;
+  readonly metadata?: CredentialMetadata;
 }
 
 export interface SentRequest {
   readonly url: string;
   readonly method: string;
   readonly key: string | null;
+  readonly headers: Headers;
   readonly body: string;
   readonly redirect: RequestRedirect;
 }
@@ -109,11 +111,17 @@ export interface Harness {
   removeAccount(accountID: string): void;
   setUnresolvable(accountID: string, value: boolean): void;
   setResolveThrowsFor(accountID: string, value: boolean): void;
+  setKey(accountID: string, key: string, metadata?: CredentialMetadata): void;
 }
 
 export function createHarness(input: HarnessOptions): Harness {
   const accounts = input.accounts.map((account) => ({ ...account }));
-  const keys = new Map(accounts.map((account) => [account.id, account.key] as const));
+  const credentials = new Map<string, UsageCredential>(
+    accounts.map((account) => [
+      account.id,
+      account.metadata === undefined ? { key: account.key } : { key: account.key, metadata: account.metadata },
+    ]),
+  );
   const unresolvable = new Set<string>(input.unresolvable ?? []);
   const resolveThrowsFor = new Set<string>();
   const usageResults = new Map<string, UsageResult>(Object.entries(input.usage ?? {}));
@@ -160,8 +168,7 @@ export function createHarness(input: HarnessOptions): Harness {
       }
       const fallback = (): UsageCredential | undefined => {
         if (unresolvable.has(accountID)) return undefined;
-        const key = keys.get(accountID);
-        return key === undefined ? undefined : { key };
+        return credentials.get(accountID);
       };
       if (input.resolveKey !== undefined) return await input.resolveKey(accountID, fallback);
       return fallback();
@@ -202,6 +209,7 @@ export function createHarness(input: HarnessOptions): Harness {
         url: request.url,
         method: request.method,
         key: keyOf(request.headers),
+        headers: new Headers(request.headers),
         body: await copy.text(),
         redirect: request.redirect,
       });
@@ -228,12 +236,25 @@ export function createHarness(input: HarnessOptions): Harness {
     now: () => now,
     addAccount: (account) => {
       accounts.push({ ...account });
-      keys.set(account.id, account.key);
+      credentials.set(
+        account.id,
+        account.metadata === undefined ? { key: account.key } : { key: account.key, metadata: account.metadata },
+      );
+    },
+    setKey: (accountID, key, metadata) => {
+      const account = accounts.find((entry) => entry.id === accountID);
+      if (account !== undefined) {
+        account.key = key;
+        if (metadata !== undefined) account.metadata = metadata;
+      }
+      const existing = credentials.get(accountID);
+      const nextMetadata = metadata === undefined ? existing?.metadata : metadata;
+      credentials.set(accountID, nextMetadata === undefined ? { key } : { key, metadata: nextMetadata });
     },
     removeAccount: (accountID) => {
       const index = accounts.findIndex((account) => account.id === accountID);
       if (index !== -1) accounts.splice(index, 1);
-      keys.delete(accountID);
+      credentials.delete(accountID);
     },
     setUnresolvable: (accountID, value) => {
       if (value) unresolvable.add(accountID);

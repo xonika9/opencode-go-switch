@@ -29,6 +29,9 @@ All notable changes to this project are documented in this file. The format is b
 - On a forced switch when no known account is usable, the switcher now syncs the host's account list once per request before giving up, so newly connected accounts are discovered even with `pollIntervalMs: 0` or before the next poll.
 - OpenCode's `onRetry` hook now evaluates confirmed exhaustion at the scheduled retry time (`now + delay`), preserving retries scheduled after a window resets.
 - Removing the active account now switches with `from: <label>` and cause `<label> removed` without re-running the startup usage wait, and initial startup switch reasons now reflect the chosen account's actual state (`startup: earliest monthly reset`, `startup: eligible`, or `startup: usage unknown`).
+- Switching between organization-scoped and personal credentials now updates or removes `x-opencode-org-id` from outgoing and retried requests instead of leaving the previous account's organization header attached.
+- Rotating an API key on an existing account (in OpenCode or by re-running `/login` on a Pi slot) now clears that account's prior usage, cooldown, and invalid-key state immediately so the new key becomes selectable without a restart.
+- Marking an account's key as invalid now clears its stale usage figures so `go_accounts` shows unknown usage and reset time instead of old percentages.
 
 ## 26.11.2201 - 2026-11-22
 

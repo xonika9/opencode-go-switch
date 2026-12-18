@@ -261,6 +261,72 @@ describe("choosing an account for a request", () => {
     expect(input.request.headers.get("authorization")).toBe(`Bearer ${KEY_C9}`);
   });
 
+  test("sets or deletes x-opencode-org-id when switching between org and personal credentials", async () => {
+    const orgAccounts = [
+      { id: "c9", label: "cooper9", key: KEY_C9, metadata: { orgID: "org-a" } },
+      { id: "c95", label: "cooper95", key: KEY_C95, metadata: { orgID: "org-b" } },
+      { id: "c99", label: "cooper99", key: KEY_C99 },
+    ];
+    const harness = createHarness({
+      accounts: orgAccounts,
+      stored: "c9",
+      usage: {
+        c9: exhaustedMonthly(T0 + 10 * DAY),
+        c95: headroom(20, T0 + 2 * DAY),
+        c99: headroom(20, T0 + 5 * DAY),
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    // Pre-flight switch from org-a to org-b replaces the org header (and does not choose c99).
+    const firstRequest = new Request("https://opencode.ai/zen/go/v1/messages", {
+      method: "POST",
+      headers: { authorization: "Bearer opencode-managed", "x-opencode-org-id": "org-a" },
+      body: "{}",
+    });
+    const first = { model: provider, request: firstRequest };
+    await harness.switcher.onRequest(first);
+    expect(keyOf(first.request.headers)).toBe(KEY_C95);
+    expect(first.request.headers.get("x-opencode-org-id")).toBe("org-b");
+    expect(harness.stored()).toBe("c95");
+
+    // Pre-flight switch from org-b to personal (no orgID) deletes x-opencode-org-id.
+    harness.setUsage("c95", exhaustedMonthly(T0 + 2 * DAY));
+    await harness.switcher.refresh();
+    const secondRequest = new Request("https://opencode.ai/zen/go/v1/messages", {
+      method: "POST",
+      headers: { authorization: "Bearer opencode-managed", "x-opencode-org-id": "org-b" },
+      body: "{}",
+    });
+    const second = { model: provider, request: secondRequest };
+    await harness.switcher.onRequest(second);
+    expect(keyOf(second.request.headers)).toBe(KEY_C99);
+    expect(second.request.headers.get("x-opencode-org-id")).toBeNull();
+    expect(harness.stored()).toBe("c99");
+  });
+
+  test("deletes x-opencode-org-id when target metadata.orgID is empty or contains CR/LF/NUL", async () => {
+    for (const badOrg of ["", "   ", "org-b\r\nX-Evil: 1", "org-b\n", "org-b\r", "org-b\0"]) {
+      const harness = createHarness({
+        accounts: [{ id: "c9", label: "cooper9", key: KEY_C9, metadata: { orgID: badOrg } }],
+        stored: "c9",
+      });
+      await harness.switcher.init();
+
+      const request = new Request("https://opencode.ai/zen/go/v1/messages", {
+        method: "POST",
+        headers: { authorization: "Bearer opencode-managed", "x-opencode-org-id": "org-a" },
+        body: "{}",
+      });
+      const input = { model: provider, request };
+      await harness.switcher.onRequest(input);
+
+      expect(keyOf(input.request.headers)).toBe(KEY_C9);
+      expect(input.request.headers.get("x-opencode-org-id")).toBeNull();
+    }
+  });
+
   test("never throws when the credential cannot be resolved", async () => {
     const harness = createHarness({ accounts: [accounts[0]!], unresolvable: ["c9"] });
     await harness.switcher.init();
@@ -577,6 +643,126 @@ describe("limits inside the response hook", () => {
     expect(harness.sent[0]?.key).toBe(KEY_C95);
     expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 invalid key" }]);
     expect(await harness.switcher.status()).toContain("cooper9 - invalid key");
+  });
+
+  test("retries inside onResponse replace org-a with org-b and clear x-opencode-org-id for personal", async () => {
+    const orgAccounts = [
+      { id: "c9", label: "cooper9", key: KEY_C9, metadata: { orgID: "org-a" } },
+      { id: "c95", label: "cooper95", key: KEY_C95, metadata: { orgID: "org-b" } },
+      { id: "c99", label: "cooper99", key: KEY_C99 },
+    ];
+    let attempt = 0;
+    const harness = createHarness({
+      accounts: orgAccounts,
+      stored: "c9",
+      usage: {
+        c9: headroom(30, T0 + 3 * DAY),
+        c95: headroom(20, T0 + DAY),
+        c99: headroom(20, T0 + 5 * DAY),
+      },
+      respond: () => {
+        attempt += 1;
+        if (attempt === 1) {
+          harness.setUsage("c95", exhaustedMonthly(T0 + DAY));
+          return new Response("limited", { status: 429 });
+        }
+        return new Response("ok", { status: 200 });
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const requestInput = await sentWith(harness);
+    expect(keyOf(requestInput.request.headers)).toBe(KEY_C9);
+    expect(requestInput.request.headers.get("x-opencode-org-id")).toBe("org-a");
+
+    harness.setUsage("c9", exhaustedMonthly(T0 + 3 * DAY));
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("limited", { status: 429 }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent.map((entry) => [entry.key, entry.headers.get("x-opencode-org-id")])).toEqual([
+      [KEY_C95, "org-b"],
+      [KEY_C99, null],
+    ]);
+  });
+
+  test("marking an account with prior monthly 40% invalid via 401 clears stale usage in status", async () => {
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: {
+        c9: headroom(40, T0 + 10 * DAY),
+        c95: headroom(20, T0 + 12 * DAY),
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    expect(await harness.switcher.status()).toContain("monthly 40%");
+
+    const requestInput = await sentWith(harness);
+    harness.setUsage("c9", { type: "unavailable" });
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("unauthorized", { status: 401 }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+
+    const text = await harness.switcher.status();
+    const cooper9Block = text.split("\n\n").find((block) => block.startsWith("cooper9 - "));
+    expect(cooper9Block).toBeDefined();
+    expect(cooper9Block).toContain("cooper9 - invalid key");
+    expect(cooper9Block).toContain("5h unknown · weekly unknown · monthly unknown");
+    expect(cooper9Block).toContain("monthly reset unknown");
+    expect(cooper9Block).not.toContain("monthly 40%");
+  });
+
+  test("marking an account invalid via poll or limit usage read also clears prior usage", async () => {
+    const polled = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(40, T0 + 10 * DAY), c95: headroom(20, T0 + 12 * DAY) },
+    });
+    await polled.switcher.init();
+    await polled.switcher.refresh();
+    polled.setUsage("c9", { type: "invalid-key" });
+    await polled.switcher.refresh();
+
+    const polledBlock = (await polled.switcher.status()).split("\n\n").find((b) => b.startsWith("cooper9"));
+    expect(polledBlock).toContain("cooper9 (current) - invalid key");
+    expect(polledBlock).toContain("5h unknown · weekly unknown · monthly unknown");
+    expect(polledBlock).toContain("monthly reset unknown");
+    expect(polledBlock).not.toContain("monthly 40%");
+
+    const onLimit = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(40, T0 + 10 * DAY), c95: headroom(20, T0 + 12 * DAY) },
+    });
+    await onLimit.switcher.init();
+    await onLimit.switcher.refresh();
+    const req = await sentWith(onLimit);
+    onLimit.setUsage("c9", { type: "invalid-key" });
+    await onLimit.switcher.onResponse({
+      model: provider,
+      request: req.request,
+      response: new Response("limited", { status: 429 }),
+    });
+
+    const limitBlock = (await onLimit.switcher.status()).split("\n\n").find((b) => b.startsWith("cooper9 - "));
+    expect(limitBlock).toContain("cooper9 - invalid key");
+    expect(limitBlock).toContain("5h unknown · weekly unknown · monthly unknown");
+    expect(limitBlock).toContain("monthly reset unknown");
+    expect(limitBlock).not.toContain("monthly 40%");
   });
 
   test("a 403 changes nothing and is returned unchanged", async () => {
@@ -2553,5 +2739,165 @@ describe("switch serialization and bounded side effects", () => {
     expect(statusText).toContain("last switch: cooper9 → cooper95, cooper9 cooling down");
     expect(statusText).not.toContain("cooper9 usage unknown");
     expect(statusText).not.toContain("cooper9 has headroom");
+  });
+});
+
+describe("key rotation", () => {
+  const HEX_SHA256 = /\b[0-9a-f]{64}\b/i;
+
+  function expectNoSecrets(
+    harness: ReturnType<typeof createHarness>,
+    status: string,
+    keys: readonly string[],
+  ): void {
+    const surfaces = [status, JSON.stringify(harness.notifications), String(harness.stored() ?? "")];
+    for (const surface of surfaces) {
+      for (const key of keys) expect(surface).not.toContain(key);
+      expect(surface).not.toMatch(HEX_SHA256);
+    }
+  }
+
+  test("rotating a key on an exhausted account clears prior state and makes it selectable over unrotated blocked accounts", async () => {
+    const rotatedKey = "fake-key-cooper95-rotated-778899";
+    const harness = createHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: exhaustedMonthly(T0 + 4 * DAY),
+        c95: exhaustedMonthly(T0 + 5 * DAY),
+        c99: exhaustedMonthly(T0 + 6 * DAY),
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    // Rotate c95 only; c99 remains exhausted and must not be chosen.
+    harness.setKey("c95", rotatedKey);
+    harness.setUsage("c95", headroom(5, T0 + 15 * DAY));
+
+    const req = await sentWith(harness);
+    expect(keyOf(req.request.headers)).toBe(rotatedKey);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.activated).toEqual(["c95"]);
+
+    const text = await harness.switcher.status();
+    expect(text).toContain("cooper95 (current) - eligible");
+    expect(text).toContain("monthly 5%");
+    expect(text).toContain("cooper99 - exhausted: monthly");
+    expect((await harness.switcher.status("cooper99")).split("\n")[0]).toContain(
+      'Refused: "cooper99" is exhausted',
+    );
+    expectNoSecrets(harness, text, [KEY_C9, KEY_C95, KEY_C99, rotatedKey]);
+  });
+
+  test("rotating a key on an invalid account immediately clears invalidKey so explicit selection succeeds", async () => {
+    const rotatedKey = "fake-key-cooper95-rotated-aabbcc";
+    const harness = createHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: headroom(20, T0 + 4 * DAY),
+        c95: { type: "invalid-key" },
+        c99: { type: "invalid-key" },
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    expect((await harness.switcher.status("cooper95")).split("\n")[0]).toContain(
+      'Refused: "cooper95" has an invalid key',
+    );
+
+    // Rotate c95's key while usage is unavailable; c95 becomes usable (unknown) while c99 stays refused.
+    harness.setKey("c95", rotatedKey);
+    harness.setUsage("c95", { type: "unavailable" });
+
+    const selected = await harness.switcher.status("cooper95");
+    expect(selected).toContain("current: cooper95 - explicitly selected");
+    expect(selected).toContain("cooper95 (current) - usage unknown");
+    expect(selected).toContain("cooper99 - invalid key");
+    expect((await harness.switcher.status("cooper99")).split("\n")[0]).toContain(
+      'Refused: "cooper99" has an invalid key',
+    );
+
+    const req = await sentWith(harness);
+    expect(keyOf(req.request.headers)).toBe(rotatedKey);
+    expectNoSecrets(harness, selected, [KEY_C9, KEY_C95, KEY_C99, rotatedKey]);
+  });
+
+  test("rotating a key on a cooling-down account clears cooldownUntil so onResponse retries on it instead of an unrotated account", async () => {
+    const rotatedKey = "fake-key-cooper95-rotated-ddeeff";
+    const harness = createHarness({
+      accounts: allAccounts,
+      stored: "c95",
+      usageThrows: true,
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    // Put both c95 and c99 into a 60-minute cooldown, landing on c9.
+    const first = await sentWith(harness);
+    expect(keyOf(first.request.headers)).toBe(KEY_C95);
+    await harness.switcher.onResponse({
+      model: provider,
+      request: first.request,
+      response: new Response("rate limited", { status: 429, headers: { "retry-after": "3600" } }),
+    });
+    // onResponse moved from c95 to c9 (label order among unknown: cooper9 < cooper99).
+    expect(harness.stored()).toBe("c9");
+
+    // Also put c99 on cooldown by selecting it and hitting 429.
+    await harness.switcher.status("cooper99");
+    const onC99 = await sentWith(harness);
+    expect(keyOf(onC99.request.headers)).toBe(KEY_C99);
+    await harness.switcher.onResponse({
+      model: provider,
+      request: onC99.request,
+      response: new Response("rate limited", { status: 429, headers: { "retry-after": "3600" } }),
+    });
+    expect(harness.stored()).toBe("c9");
+    expect(await harness.switcher.status()).toContain("cooper95 - cooling down");
+    expect(await harness.switcher.status()).toContain("cooper99 - cooling down");
+
+    // Rotate only c95; when c9 now hits 429, c95 must be chosen and c99 must remain cooling down.
+    harness.setKey("c95", rotatedKey);
+    const onC9 = await sentWith(harness);
+    expect(keyOf(onC9.request.headers)).toBe(KEY_C9);
+    const retryInput = {
+      model: provider,
+      request: onC9.request,
+      response: new Response("rate limited", { status: 429, headers: { "retry-after": "3600" } }),
+    };
+    await harness.switcher.onResponse(retryInput);
+
+    expect(retryInput.response.status).toBe(200);
+    expect(harness.sent.at(-1)?.key).toBe(rotatedKey);
+    expect(harness.stored()).toBe("c95");
+
+    const text = await harness.switcher.status();
+    expect(text).toContain("cooper95 (current) - usage unknown");
+    expect(text).toContain("cooper99 - cooling down");
+    expectNoSecrets(harness, text, [KEY_C9, KEY_C95, KEY_C99, rotatedKey]);
+  });
+
+  test("rotating the current blocked account's own key keeps it active on the next request instead of switching away", async () => {
+    const rotatedKey = "fake-key-cooper9-rotated-112233";
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: {
+        c9: exhaustedMonthly(T0 + 4 * DAY),
+        c95: headroom(20, T0 + 10 * DAY),
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    harness.setKey("c9", rotatedKey);
+    const req = await sentWith(harness);
+
+    expect(keyOf(req.request.headers)).toBe(rotatedKey);
+    expect(harness.stored()).toBe("c9");
+    expect(harness.activated).toEqual([]);
   });
 });
