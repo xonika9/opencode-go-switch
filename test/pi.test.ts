@@ -40,12 +40,14 @@ const originalFetch = globalThis.fetch;
 const originalSetInterval = globalThis.setInterval;
 const originalClearInterval = globalThis.clearInterval;
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+const originalApiKey = process.env.OPENCODE_API_KEY;
 let agentDir = "";
 const running: Array<() => Promise<void>> = [];
 
 beforeEach(async () => {
   agentDir = await mkdtemp(join(tmpdir(), "go-switch-pi-"));
   process.env.PI_CODING_AGENT_DIR = agentDir;
+  delete process.env.OPENCODE_API_KEY;
 });
 
 afterEach(async () => {
@@ -55,6 +57,8 @@ afterEach(async () => {
   globalThis.clearInterval = originalClearInterval;
   if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+  if (originalApiKey === undefined) delete process.env.OPENCODE_API_KEY;
+  else process.env.OPENCODE_API_KEY = originalApiKey;
   await rm(agentDir, { recursive: true, force: true });
 });
 
@@ -421,6 +425,39 @@ describe("requests", () => {
     await switchingFetch(request);
     expect(received).toBe(request);
   });
+
+  test.each(["null", "[]", '{"current":123}', '{"current":""}'])(
+    "malformed state file shape (%s) falls back to normal selection and is overwritten",
+    async (raw) => {
+      await writeFile(join(agentDir, "opencode-go-switch.json"), raw);
+      const sent = fakeGo(new Set());
+      const { registry } = await startedWith(BOTH);
+
+      await ask(registry);
+
+      expect(sent.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${KEY_ONE}`]);
+      expect(sent.map((request) => request.headers.get("authorization"))).not.toContain(`Bearer ${KEY_TWO}`);
+      expect(JSON.parse(await readFile(join(agentDir, "opencode-go-switch.json"), "utf8"))).toEqual({ current: GO });
+    },
+  );
+
+  test("registry.stream also wraps transport and retries on the next account", async () => {
+    const limited = new Set<string>();
+    const sent = fakeGo(limited);
+    const { registry, notifications, command } = await startedWith(BOTH);
+    await command();
+
+    limited.add(KEY_ONE);
+    await registry
+      .stream(modelOf(registry), { messages: [{ role: "user", content: "hi", timestamp: 0 }] })
+      .result();
+
+    expect(sent.map((request) => request.headers.get("authorization"))).toEqual([
+      `Bearer ${KEY_ONE}`,
+      `Bearer ${KEY_TWO}`,
+    ]);
+    expect(notifications.at(-1)).toBe("Now using two (one monthly limit)");
+  });
 });
 
 describe("accounts", () => {
@@ -768,6 +805,126 @@ describe("accounts", () => {
     expect(status).toContain("broken - invalid key");
     expect(status).not.toContain("bad\nkey");
   });
+
+  test("login refuses an empty API key and accepts a blank label using the slot id", async () => {
+    fakeGo(new Set());
+    const { runtime, command } = await startedWith({ [GO]: credential(KEY_ONE, "one") });
+    await command();
+
+    const emptyAnswers: Record<string, string> = { text: "two", secret: "   " };
+    await expect(
+      runtime.login(SECOND, "api_key", {
+        prompt: async (prompt: AuthPrompt) => emptyAnswers[prompt.type] ?? "",
+        notify: () => undefined,
+      }),
+    ).rejects.toThrow("No API key entered");
+
+    const blankLabelAnswers: Record<string, string> = { text: "   ", secret: KEY_TWO };
+    await runtime.login(SECOND, "api_key", {
+      prompt: async (prompt: AuthPrompt) => blankLabelAnswers[prompt.type] ?? "",
+      notify: () => undefined,
+    });
+
+    const text = await command();
+    expect(text).toContain("OpenCode Go accounts (2 connected)");
+    expect(text).toContain(`${SECOND} - `);
+    expect(text).not.toContain(KEY_TWO);
+  });
+
+  test("a slot provider has no models and refuses stream and streamSimple", async () => {
+    fakeGo(new Set());
+    const { registry } = await startedWith({ [GO]: credential(KEY_ONE, "one") });
+    const slot = registry.getProvider(SECOND);
+    expect(slot).toBeDefined();
+    expect(slot!.getModels()).toEqual([]);
+
+    const model = modelOf(registry);
+    const context = { messages: [] } as never;
+    expect(() => slot!.stream(model, context)).toThrow(`${SECOND} only stores an account; use a model of ${GO}`);
+    expect(() => slot!.streamSimple(model, context)).toThrow(`${SECOND} only stores an account; use a model of ${GO}`);
+  });
+
+  test("a getProviderAuth throw during load keeps the account listed and routes requests to the working account", async () => {
+    const sent = fakeGo(new Set());
+    const { registry } = await createRuntime(BOTH);
+    const originalGetAuth = registry.getProviderAuth.bind(registry);
+    registry.getProviderAuth = async (id: string) => {
+      if (id === SECOND) throw new Error("keychain unavailable");
+      return originalGetAuth(id);
+    };
+
+    const extension = loadExtension(registry);
+    await extension.start();
+
+    const text = await extension.command();
+    expect(text).toContain("OpenCode Go accounts (2 connected)");
+    expect(text).toContain("one - eligible");
+    expect(text).toContain(`${SECOND} - usage unknown`);
+
+    await ask(registry);
+    expect(sent.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${KEY_ONE}`]);
+    expect(sent.map((request) => request.headers.get("authorization"))).not.toContain(`Bearer ${KEY_TWO}`);
+  });
+
+  test("supports up to 20 connected accounts and does not offer a 21st slot", async () => {
+    fakeGo(new Set());
+    const credentials: Record<string, ApiKeyCredential> = {
+      [GO]: credential("fake-key-slot-1", "acc1"),
+    };
+    for (let i = 2; i <= 20; i++) {
+      credentials[`${GO}-${i}`] = credential(`fake-key-slot-${i}`, `acc${i}`);
+    }
+
+    const { registry, command } = await startedWith(credentials);
+    const text = await command();
+
+    expect(text).toContain("OpenCode Go accounts (20 connected)");
+    expect(registry.getProvider(`${GO}-20`)).toBeDefined();
+    expect(registry.getProvider(`${GO}-21`)).toBeUndefined();
+  });
+
+  test("logging out removes the account and subsequent requests fall back to the remaining account", async () => {
+    const sent = fakeGo(new Set());
+    const { runtime, registry, command } = await startedWith(BOTH);
+
+    expect(await command("two")).toContain("current: two - explicitly selected");
+    await ask(registry);
+    expect(sent.at(-1)!.headers.get("authorization")).toBe(`Bearer ${KEY_TWO}`);
+
+    await runtime.logout(SECOND);
+    const afterLogout = await command();
+    expect(afterLogout).toContain("OpenCode Go accounts (1 connected)");
+    expect(afterLogout).toContain("one");
+    expect(afterLogout).not.toContain("two -");
+
+    await ask(registry);
+    expect(sent.at(-1)!.headers.get("authorization")).toBe(`Bearer ${KEY_ONE}`);
+    expect(sent.at(-1)!.headers.get("authorization")).not.toBe(`Bearer ${KEY_TWO}`);
+  });
+
+  test("OPENCODE_API_KEY env fallback connects the primary account and switches to a slot on limit", async () => {
+    process.env.OPENCODE_API_KEY = KEY_ONE;
+    const limited = new Set<string>();
+    const sent = fakeGo(limited);
+    const { registry, command } = await startedWith({ [SECOND]: credential(KEY_TWO, "two") });
+
+    const text = await command();
+    expect(text).toContain("OpenCode Go accounts (2 connected)");
+    expect(text).toContain(`${GO} - eligible`);
+    expect(text).toContain("two - eligible");
+    expect(text).not.toContain(KEY_ONE);
+
+    await ask(registry);
+    expect(sent.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${KEY_ONE}`]);
+
+    limited.add(KEY_ONE);
+    await ask(registry);
+    expect(sent.map((request) => request.headers.get("authorization"))).toEqual([
+      `Bearer ${KEY_ONE}`,
+      `Bearer ${KEY_ONE}`,
+      `Bearer ${KEY_TWO}`,
+    ]);
+  });
 });
 
 describe("provider registration", () => {
@@ -1003,6 +1160,23 @@ describe("provider registration", () => {
     });
     expect(await extension.tool()).toBe("Go Switch is not active in this session.");
     expect(extension.complete("")).toBeNull();
+  });
+
+  test("command and tool report inactive before session_start and after session_shutdown", async () => {
+    fakeGo(new Set());
+    const { registry } = await createRuntime(BOTH);
+    const extension = loadExtension(registry);
+
+    expect(await extension.command()).toBe("Go Switch is not active in this session.");
+    expect(await extension.tool()).toBe("Go Switch is not active in this session.");
+
+    await extension.start();
+    expect(await extension.command()).toContain("OpenCode Go accounts (2 connected)");
+    expect(await extension.tool()).toContain("OpenCode Go accounts (2 connected)");
+
+    await extension.stop();
+    expect(await extension.command()).toBe("Go Switch is not active in this session.");
+    expect(await extension.tool()).toBe("Go Switch is not active in this session.");
   });
 });
 
