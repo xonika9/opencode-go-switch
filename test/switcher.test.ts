@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createSwitchingFetch } from "../src/fetch.ts";
 import type { RetryInput } from "../src/switcher.ts";
 import { createHarness, DAY, jsonRequest, keyOf, MINUTE, T0, usage, win } from "./support.ts";
 
@@ -680,6 +681,37 @@ describe("limits inside the response hook", () => {
     expect(harness.notifications).toEqual([{ label: "cooper95", reason: "cooper9 cooling down" }]);
   }, 10_000);
 
+  test("limitUsageBudgetMs timeout aborts the usage fetch signal and skips background refresh", async () => {
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + 2 * DAY), c95: headroom(20, T0 + 5 * DAY) },
+      options: { limitUsageBudgetMs: 20, pollIntervalMs: 0 },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+    harness.reads.length = 0;
+    harness.readSignals.length = 0;
+    harness.setStall("c9", true);
+
+    const requestInput = await sentWith(harness);
+    expect(keyOf(requestInput.request.headers)).toBe(KEY_C9);
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    await harness.switcher.onResponse(responseInput);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    expect(harness.reads).toEqual(["c9"]);
+    expect(harness.readSignals).toHaveLength(1);
+    expect(harness.readSignals[0]?.signal?.aborted).toBe(true);
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+    expect(harness.stored()).toBe("c95");
+  }, 10_000);
+
   test("after one usage read runs out its budget, later accounts in the same request skip the wait", async () => {
     const harness = createHarness({
       accounts: allAccounts,
@@ -1061,5 +1093,174 @@ describe("hook safety", () => {
       attempt: 1,
       decision: { retry: true, delay: 500 },
     });
+  });
+});
+
+describe("lifecycle and cancellation", () => {
+  test("stop() called immediately after start() prevents startup and periodic polls", async () => {
+    const harness = createHarness({
+      accounts,
+      loadAccountsDelayMs: 20,
+      options: { pollIntervalMs: 10 },
+    });
+    const starting = harness.switcher.start();
+    await harness.switcher.stop();
+    await starting;
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(harness.reads).toEqual([]);
+  });
+
+  test("stop() aborts in-flight usage polls and prevents post-stop polls", async () => {
+    const harness = createHarness({
+      accounts,
+      usageStalls: ["c9", "c95"],
+      options: { pollIntervalMs: 10 },
+    });
+    await harness.switcher.start();
+    const deadline = Date.now() + 1_000;
+    while (harness.readSignals.length < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(harness.readSignals).toHaveLength(2);
+    expect(harness.readSignals.every((entry) => entry.signal?.aborted === false)).toBe(true);
+
+    await harness.switcher.stop();
+    expect(harness.readSignals.every((entry) => entry.signal?.aborted === true)).toBe(true);
+
+    const afterStop = harness.reads.length;
+    await harness.switcher.refresh();
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(harness.reads.length).toBe(afterStop);
+  });
+
+  test("aborting input.request.signal during startup wait returns promptly with no switch or toast", async () => {
+    const harness = createHarness({
+      accounts,
+      usageStalls: ["c9", "c95"],
+      options: { usageTimeoutMs: 5_000 },
+    });
+    await harness.switcher.init();
+
+    const controller = new AbortController();
+    const request = jsonRequest("authorization", controller.signal);
+    const input = { model: provider, request };
+    const timer = setTimeout(() => controller.abort(), 5);
+    const started = Date.now();
+    await harness.switcher.onRequest(input);
+    const elapsed = Date.now() - started;
+    clearTimeout(timer);
+
+    expect(elapsed).toBeLessThan(50);
+    expect(input.request).toBe(request);
+    expect(harness.stored()).toBeUndefined();
+    expect(harness.activated).toEqual([]);
+    expect(harness.notifications).toEqual([]);
+    await harness.switcher.stop();
+  });
+
+  test("aborting input.request.signal during noteLimit aborts the usage read and skips switch/retry", async () => {
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + 2 * DAY), c95: headroom(20, T0 + 5 * DAY) },
+      options: { limitUsageBudgetMs: 5_000, pollIntervalMs: 0 },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+    harness.reads.length = 0;
+    harness.readSignals.length = 0;
+    harness.setStall("c9", true);
+
+    const controller = new AbortController();
+    const requestInput = { model: provider, request: jsonRequest("authorization", controller.signal) };
+    await harness.switcher.onRequest(requestInput);
+    expect(keyOf(requestInput.request.headers)).toBe(KEY_C9);
+
+    const limited = new Response("rate limited", { status: 429 });
+    const responseInput = { model: provider, request: requestInput.request, response: limited };
+    const timer = setTimeout(() => controller.abort(), 5);
+    const started = Date.now();
+    await harness.switcher.onResponse(responseInput);
+    const elapsed = Date.now() - started;
+    clearTimeout(timer);
+
+    expect(elapsed).toBeLessThan(50);
+    expect(harness.readSignals).toHaveLength(1);
+    expect(harness.readSignals[0]?.signal?.aborted).toBe(true);
+    expect(responseInput.response).toBe(limited);
+    expect(harness.sent).toEqual([]);
+    expect(harness.activated).toEqual([]);
+    expect(harness.notifications).toEqual([]);
+    expect(harness.stored()).toBe("c9");
+  });
+
+  test("createSwitchingFetch rejects with abort during startup wait and during noteLimit", async () => {
+    const startupHarness = createHarness({
+      accounts,
+      usageStalls: ["c9", "c95"],
+      options: { usageTimeoutMs: 5_000 },
+    });
+    await startupHarness.switcher.init();
+
+    let startupBaseCalls = 0;
+    const startupFetch = createSwitchingFetch(startupHarness.switcher, provider.providerID, async () => {
+      startupBaseCalls += 1;
+      return new Response("ok", { status: 200 });
+    });
+
+    const startupController = new AbortController();
+    const startupTimer = setTimeout(() => startupController.abort(new DOMException("cancelled", "AbortError")), 5);
+    const startupStarted = Date.now();
+    await expect(
+      startupFetch("https://opencode.ai/zen/go/v1/messages", {
+        method: "POST",
+        body: "{}",
+        signal: startupController.signal,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    const startupElapsed = Date.now() - startupStarted;
+    clearTimeout(startupTimer);
+
+    expect(startupElapsed).toBeLessThan(50);
+    expect(startupBaseCalls).toBe(0);
+    expect(startupHarness.stored()).toBeUndefined();
+    expect(startupHarness.notifications).toEqual([]);
+    await startupHarness.switcher.stop();
+
+    const limitHarness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + 2 * DAY), c95: headroom(20, T0 + 5 * DAY) },
+      options: { limitUsageBudgetMs: 5_000, pollIntervalMs: 0 },
+    });
+    await limitHarness.switcher.init();
+    await limitHarness.switcher.refresh();
+    limitHarness.setStall("c9", true);
+
+    const sentKeys: Array<string | null> = [];
+    const limitFetch = createSwitchingFetch(limitHarness.switcher, provider.providerID, async (request) => {
+      sentKeys.push(keyOf(request.headers));
+      return new Response("rate limited", { status: 429 });
+    });
+
+    const limitController = new AbortController();
+    const limitTimer = setTimeout(() => limitController.abort(new DOMException("cancelled", "AbortError")), 5);
+    const limitStarted = Date.now();
+    await expect(
+      limitFetch("https://opencode.ai/zen/go/v1/messages", {
+        method: "POST",
+        body: "{}",
+        signal: limitController.signal,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    const limitElapsed = Date.now() - limitStarted;
+    clearTimeout(limitTimer);
+
+    expect(limitElapsed).toBeLessThan(50);
+    expect(sentKeys).toEqual([KEY_C9]);
+    expect(limitHarness.stored()).toBe("c9");
+    expect(limitHarness.activated).toEqual([]);
+    expect(limitHarness.notifications).toEqual([]);
   });
 });

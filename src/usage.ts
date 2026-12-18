@@ -73,7 +73,10 @@ export interface FetchUsageOptions {
   readonly url: string;
   readonly timeoutMs: number;
   readonly maxBytes?: number;
+  readonly signal?: AbortSignal | undefined;
 }
+
+type TimeoutHandle = ReturnType<typeof setTimeout> & { unref?: () => void };
 
 /**
  * The usage URL for one credential, or null when it cannot be used safely. A credential that names a
@@ -101,16 +104,28 @@ function usageUrl(credential: UsageCredential, configuredUrl: string): string | 
 }
 
 /** Reads at most `maxBytes` of the body and returns null when the limit is crossed. */
-async function readCapped(response: Response, maxBytes: number): Promise<string | null> {
+async function readCapped(response: Response, maxBytes: number, signal: AbortSignal): Promise<string | null> {
+  if (signal.aborted) {
+    await response.body?.cancel().catch(() => undefined);
+    return null;
+  }
   const declared = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) return null;
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    return null;
+  }
   if (response.body === null) return null;
   const reader = response.body.getReader();
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
+      if (signal.aborted) return null;
       if (done) break;
       size += value.byteLength;
       if (size > maxBytes) {
@@ -121,6 +136,8 @@ async function readCapped(response: Response, maxBytes: number): Promise<string 
     }
   } catch {
     return null;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
   const bytes = new Uint8Array(size);
   let offset = 0;
@@ -149,10 +166,15 @@ export async function fetchUsage(
   credential: UsageCredential,
   options: FetchUsageOptions,
 ): Promise<UsageResult> {
+  if (options.signal?.aborted) return unavailable;
   const url = usageUrl(credential, options.url);
   if (url === null) return unavailable;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(1, options.timeoutMs));
+  const external = options.signal;
+  const onAbort = (): void => controller.abort(external?.reason);
+  external?.addEventListener("abort", onAbort, { once: true });
+  const timer: TimeoutHandle = setTimeout(() => controller.abort(), Math.max(1, options.timeoutMs));
+  timer.unref?.();
   try {
     const response = await options.fetch(url, {
       method: "GET",
@@ -168,7 +190,7 @@ export async function fetchUsage(
       await response.body?.cancel().catch(() => undefined);
       return unavailable;
     }
-    const text = await readCapped(response, options.maxBytes ?? MAX_USAGE_BYTES);
+    const text = await readCapped(response, options.maxBytes ?? MAX_USAGE_BYTES, controller.signal);
     if (text === null) return unavailable;
     let parsed: unknown;
     try {
@@ -182,6 +204,7 @@ export async function fetchUsage(
     return unavailable;
   } finally {
     clearTimeout(timer);
+    external?.removeEventListener("abort", onAbort);
   }
 }
 

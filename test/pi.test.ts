@@ -238,6 +238,58 @@ describe("requests", () => {
     expect(sent).toHaveLength(1);
     expect(JSON.parse(await readFile(join(agentDir, "opencode-go-switch.json"), "utf8"))).toEqual({ current: GO });
   });
+
+  test("aborting a request during a stalled limit usage read aborts promptly without switching accounts", async () => {
+    const sent: Sent[] = [];
+    const usageSignals: AbortSignal[] = [];
+    let stallUsage = false;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.hostname !== "opencode.ai") throw new Error(`unexpected host ${url.hostname}`);
+      const key = (request.headers.get("authorization") ?? "").replace("Bearer ", "");
+      if (url.pathname.endsWith("/usage")) {
+        if (stallUsage) {
+          usageSignals.push(request.signal);
+          return await new Promise<Response>((_resolve, reject) => {
+            request.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
+              once: true,
+            });
+          });
+        }
+        const open = { status: "ok", percent: 10, resetsAt: "2099-01-01T00:00:00.000Z" };
+        const resetsAt = key === KEY_ONE ? "2098-01-01T00:00:00.000Z" : "2099-01-01T00:00:00.000Z";
+        return Response.json({ usage: { rolling: open, weekly: open, monthly: { ...open, resetsAt } } });
+      }
+      sent.push({ path: url.pathname, headers: request.headers, body: await request.text() });
+      return new Response(LIMIT, { status: 429, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+
+    const { registry, notifications, command } = await startedWith(BOTH);
+    await command("one");
+    notifications.length = 0;
+    stallUsage = true;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15);
+    const started = Date.now();
+    const message = await registry
+      .streamSimple(
+        modelOf(registry),
+        { messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+        { signal: controller.signal },
+      )
+      .result();
+    const elapsed = Date.now() - started;
+    clearTimeout(timer);
+
+    expect(elapsed).toBeLessThan(500);
+    expect(message.stopReason).toBe("aborted");
+    expect(usageSignals).toHaveLength(1);
+    expect(usageSignals[0]?.aborted).toBe(true);
+    expect(sent.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${KEY_ONE}`]);
+    expect(notifications).toEqual([]);
+  });
 });
 
 describe("accounts", () => {

@@ -15,12 +15,13 @@ const validPayload = {
 
 const options = (
   fetch: FetchLike,
-  overrides: { timeoutMs?: number; maxBytes?: number; url?: string } = {},
+  overrides: { timeoutMs?: number; maxBytes?: number; url?: string; signal?: AbortSignal } = {},
 ) => ({
   fetch,
   url: overrides.url ?? DEFAULT_USAGE_URL,
   timeoutMs: overrides.timeoutMs ?? 1_000,
   maxBytes: overrides.maxBytes,
+  signal: overrides.signal,
 });
 
 interface Recorded {
@@ -298,6 +299,61 @@ describe("fetchUsage", () => {
     const result = await fetchUsage({ key: KEY }, options(slow, { timeoutMs: 20 }));
     expect(result.type).toBe("unavailable");
     expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  test("an external AbortController aborts fetchUsage immediately", async () => {
+    let fetchSignal: AbortSignal | undefined;
+    const slow: FetchLike = (_url, init) => {
+      fetchSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
+          once: true,
+        });
+      });
+    };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5);
+    const started = Date.now();
+    const result = await fetchUsage({ key: KEY }, options(slow, { timeoutMs: 10_000, signal: controller.signal }));
+    clearTimeout(timer);
+    expect(result.type).toBe("unavailable");
+    expect(fetchSignal?.aborted).toBe(true);
+    expect(Date.now() - started).toBeLessThan(200);
+  });
+
+  test("an already-aborted external AbortSignal returns unavailable without calling fetch", async () => {
+    const fake = recorder(okBody);
+    const controller = new AbortController();
+    controller.abort();
+    const result = await fetchUsage({ key: KEY }, options(fake.fetch, { signal: controller.signal }));
+    expect(result.type).toBe("unavailable");
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  test("aborting while streaming the response body cancels reading and returns unavailable", async () => {
+    const controller = new AbortController();
+    let cancelled = false;
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(streamController) {
+        pulls += 1;
+        if (pulls === 1) {
+          streamController.enqueue(new TextEncoder().encode('{"usage":'));
+          setTimeout(() => controller.abort(), 5);
+        }
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const started = Date.now();
+    const result = await fetchUsage(
+      { key: KEY },
+      options(async () => new Response(stream, { status: 200 }), { timeoutMs: 10_000, signal: controller.signal }),
+    );
+    expect(result.type).toBe("unavailable");
+    expect(cancelled).toBe(true);
+    expect(Date.now() - started).toBeLessThan(200);
   });
 
   test("a thrown error is unknown and never carries the key", async () => {

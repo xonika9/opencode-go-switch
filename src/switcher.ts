@@ -31,7 +31,7 @@ export interface SwitcherDeps {
   readonly now: () => number;
   readonly loadAccounts: () => Promise<readonly AccountInfo[]>;
   readonly resolveKey: (accountID: string) => Promise<UsageCredential | undefined>;
-  readonly readUsage: (credential: UsageCredential) => Promise<UsageResult>;
+  readonly readUsage: (credential: UsageCredential, signal?: AbortSignal) => Promise<UsageResult>;
   readonly activate: (accountID: string) => Promise<void>;
   readonly loadCurrent: () => Promise<string | undefined>;
   readonly saveCurrent: (accountID: string) => Promise<void>;
@@ -70,6 +70,7 @@ interface RequestState {
 }
 
 type IntervalHandle = ReturnType<typeof setInterval> & { unref?: () => void };
+type TimeoutHandle = ReturnType<typeof setTimeout> & { unref?: () => void };
 
 const STICKY = "sticky: still has headroom";
 const STICKY_UNKNOWN = "sticky: usage unknown";
@@ -102,6 +103,30 @@ function cloneRequest(request: Request): Request | undefined {
   }
 }
 
+/** Links optional external signals onto a fresh controller and returns a cleanup for its listeners. */
+function linkSignals(...signals: Array<AbortSignal | undefined>): {
+  readonly controller: AbortController;
+  readonly dispose: () => void;
+} {
+  const controller = new AbortController();
+  const cleanups: Array<() => void> = [];
+  for (const signal of signals) {
+    if (signal === undefined) continue;
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+      break;
+    }
+    const onAbort = (): void => controller.abort(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    cleanups.push(() => signal.removeEventListener("abort", onAbort));
+  }
+  const dispose = (): void => {
+    for (const cleanup of cleanups.splice(0)) cleanup();
+  };
+  if (controller.signal.aborted) dispose();
+  return { controller, dispose };
+}
+
 /**
  * Owns the account list, the current account, usage knowledge, and the request hooks.
  * All I/O arrives through `deps`, so tests drive it without a real OpenCode or network.
@@ -117,6 +142,8 @@ export function createSwitcher(deps: SwitcherDeps) {
   let polling: Promise<void> | null = null;
   let deciding: Promise<unknown> = Promise.resolve();
   let starting: Promise<void> | null = null;
+  let stopped = false;
+  const lifecycle = new AbortController();
   const requests = new WeakMap<Request, RequestState>();
 
   const find = (id: string | null): Account | undefined =>
@@ -127,7 +154,9 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   async function syncAccounts(): Promise<void> {
+    if (stopped) return;
     const infos = await deps.loadAccounts();
+    if (stopped) return;
     const previous = new Map(accounts.map((account) => [account.id, account] as const));
     accounts = infos.map((info) => {
       const before = previous.get(info.id);
@@ -145,21 +174,25 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   async function pollOnce(): Promise<void> {
+    if (stopped) return;
     try {
       await syncAccounts();
     } catch {
       return;
     }
+    if (stopped) return;
     const now = deps.now();
     const snapshot = [...accounts];
     await Promise.all(
       snapshot.map(async (account) => {
+        if (stopped) return;
         let credential: UsageCredential | undefined;
         try {
           credential = await deps.resolveKey(account.id);
         } catch {
           return;
         }
+        if (stopped) return;
         if (credential === undefined || credential.key === "") {
           account.invalidKey = true;
           account.checkedAt = now;
@@ -167,10 +200,11 @@ export function createSwitcher(deps: SwitcherDeps) {
         }
         let result: UsageResult;
         try {
-          result = await deps.readUsage(credential);
+          result = await deps.readUsage(credential, lifecycle.signal);
         } catch {
           result = { type: "unavailable" };
         }
+        if (stopped) return;
         account.checkedAt = now;
         if (result.type === "usage") {
           recordUsage(account, result.usage, now);
@@ -182,6 +216,7 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   function refresh(): Promise<void> {
+    if (stopped) return Promise.resolve();
     polling ??= pollOnce().finally(() => {
       polling = null;
     });
@@ -189,37 +224,71 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   async function boot(): Promise<void> {
+    if (stopped) return;
     try {
       await syncAccounts();
     } catch {
       return;
     }
+    if (stopped) return;
     startupPoll = refresh();
     const stored = await deps.loadCurrent().catch(() => undefined);
+    if (stopped) return;
     if (stored !== undefined && accounts.some((account) => account.id === stored)) {
       current = stored;
       currentReason = RESTORED;
     }
   }
 
-  function withDeadline<T>(promise: Promise<T>, ms: number, onTimeout: () => T): Promise<T> {
+  function withDeadline<T>(
+    promise: Promise<T>,
+    ms: number,
+    onTimeout: () => T,
+    signal?: AbortSignal,
+    onAbort?: () => T,
+  ): Promise<T> {
+    if (signal?.aborted) return Promise.resolve((onAbort ?? onTimeout)());
     return new Promise<T>((resolve) => {
       let settled = false;
-      let limit: ReturnType<typeof setTimeout> | undefined;
+      let limit: TimeoutHandle | undefined;
+      const cleanup = (): void => {
+        if (limit !== undefined) clearTimeout(limit);
+        signal?.removeEventListener("abort", handleAbort);
+      };
       const finish = (value: T): void => {
         if (settled) return;
         settled = true;
-        if (limit !== undefined) clearTimeout(limit);
+        cleanup();
         resolve(value);
       };
-      limit = setTimeout(() => finish(onTimeout()), Math.max(0, ms));
-      promise.then(finish, () => finish(onTimeout()));
+      const handleAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve((onAbort ?? onTimeout)());
+      };
+      const handleTimeout = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(onTimeout());
+      };
+      signal?.addEventListener("abort", handleAbort, { once: true });
+      limit = setTimeout(handleTimeout, Math.max(0, ms));
+      limit.unref?.();
+      promise.then(finish, handleTimeout);
     });
   }
 
   /** Waits for the startup poll, but never longer than the usage timeout. */
-  function awaitStartupUsage(): Promise<void> {
-    return withDeadline(startupPoll ?? refresh(), deps.options.usageTimeoutMs, () => undefined);
+  async function awaitStartupUsage(signal?: AbortSignal): Promise<void> {
+    const linked = linkSignals(lifecycle.signal, signal);
+    if (linked.controller.signal.aborted) return;
+    try {
+      await withDeadline(startupPoll ?? refresh(), deps.options.usageTimeoutMs, () => undefined, linked.controller.signal);
+    } finally {
+      linked.dispose();
+    }
   }
 
   /** Runs a decision alone, so two failures cannot both switch and both announce it. */
@@ -238,12 +307,15 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   async function switchTo(account: Account, reason: string, cause: string): Promise<void> {
+    if (stopped) return;
     const previous = currentAccount()?.label ?? null;
     current = account.id;
     currentReason = reason;
     lastSwitch = { from: previous, to: account.label, cause, at: deps.now() };
     await ignoreFailure(() => deps.saveCurrent(account.id));
+    if (stopped) return;
     await ignoreFailure(() => deps.activate(account.id));
+    if (stopped) return;
     await ignoreFailure(() => deps.notify({ label: account.label, reason: cause }));
   }
 
@@ -273,15 +345,34 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   /** Reads usage without letting a slow endpoint hold the request for longer than the budget. */
-  function readUsageBounded(credential: UsageCredential, onTimeout: () => void): Promise<UsageResult> {
-    return withDeadline(
-      deps.readUsage(credential).catch((): UsageResult => ({ type: "unavailable" })),
-      deps.options.limitUsageBudgetMs,
-      () => {
-        onTimeout();
-        return { type: "unavailable" };
-      },
-    );
+  async function readUsageBounded(
+    credential: UsageCredential,
+    signal: AbortSignal | undefined,
+    onTimeout: () => void,
+  ): Promise<UsageResult> {
+    const linked = linkSignals(lifecycle.signal, signal);
+    if (linked.controller.signal.aborted) return { type: "unavailable" };
+    try {
+      let read: Promise<UsageResult>;
+      try {
+        read = deps.readUsage(credential, linked.controller.signal).catch((): UsageResult => ({ type: "unavailable" }));
+      } catch {
+        read = Promise.resolve({ type: "unavailable" });
+      }
+      return await withDeadline(
+        read,
+        deps.options.limitUsageBudgetMs,
+        () => {
+          onTimeout();
+          linked.controller.abort();
+          return { type: "unavailable" };
+        },
+        linked.controller.signal,
+        () => ({ type: "unavailable" }),
+      );
+    } finally {
+      linked.dispose();
+    }
   }
 
   /** Per-request memory of a usage endpoint that already ran out its budget once. */
@@ -293,19 +384,27 @@ export function createSwitcher(deps: SwitcherDeps) {
    * Applies a 429/402 to one account. Returns false when a fresh usage read says the account still
    * has headroom in every window (so the limit was not ours and the response should stand).
    */
-  async function noteLimit(id: string | null, response: Response, reads: LimitReads): Promise<boolean> {
+  async function noteLimit(
+    id: string | null,
+    response: Response,
+    reads: LimitReads,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (stopped || signal?.aborted) return false;
     const account = find(id);
     if (account === undefined) return true;
     const credential = await keyFor(account.id);
+    if (stopped || signal?.aborted) return false;
     if (credential === undefined) return true;
     const now = deps.now();
     // Once the endpoint has timed out in this request, the next account would only wait out the same
     // budget before reaching the same cooldown, so it goes there directly.
     const result: UsageResult = reads.slow
       ? { type: "unavailable" }
-      : await readUsageBounded(credential, () => {
+      : await readUsageBounded(credential, signal, () => {
           reads.slow = true;
         });
+    if (stopped || signal?.aborted) return false;
     if (result.type === "usage") {
       recordUsage(account, result.usage, now);
       if (exhaustedWindow(result.usage, now) !== null) {
@@ -323,7 +422,7 @@ export function createSwitcher(deps: SwitcherDeps) {
     }
     const wait = retryAfterMs(response.headers.get("retry-after"), now);
     account.cooldownUntil = now + (wait ?? deps.options.fallbackCooldownMs);
-    void refresh();
+    if (!reads.slow) void refresh();
     return true;
   }
 
@@ -374,31 +473,41 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   async function begin(): Promise<void> {
+    if (stopped) return;
     await api.init();
+    if (stopped) return;
     if (timer === null && deps.options.pollIntervalMs > 0) {
       timer = setInterval(() => {
-        void refresh();
+        if (!stopped) void refresh();
       }, deps.options.pollIntervalMs);
       timer.unref?.();
     }
-    void (startupPoll ?? refresh());
+    if (!stopped) void (startupPoll ?? refresh());
   }
 
   const api = {
     /** Loads accounts and the persisted current account. Safe to call repeatedly. */
     init(): Promise<void> {
+      if (stopped) return ready ?? Promise.resolve();
       ready ??= boot();
       return ready;
     },
 
     /** Loads state, then polls usage in the background and keeps polling. */
     start(): Promise<void> {
+      if (stopped) return Promise.resolve();
       starting ??= begin();
       return starting;
     },
 
     async stop(): Promise<void> {
-      await starting?.catch(() => undefined);
+      stopped = true;
+      lifecycle.abort();
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      await Promise.allSettled([ready, starting]);
       if (timer !== null) {
         clearInterval(timer);
         timer = null;
@@ -426,11 +535,15 @@ export function createSwitcher(deps: SwitcherDeps) {
     /** Puts the current account's key on the request, switching first when it is known to be blocked. */
     async onRequest(input: HttpRequestInput): Promise<void> {
       try {
+        const signal = input.request.signal;
+        if (stopped || signal.aborted) return;
         await api.init();
+        if (stopped || signal.aborted) return;
         let account = currentAccount();
 
         if (account === undefined) {
-          await awaitStartupUsage();
+          await awaitStartupUsage(signal);
+          if (stopped || signal.aborted) return;
           // Another request may have picked while this one waited; reuse its choice.
           const chosen = currentAccount();
           if (chosen !== undefined && usableAsCurrent(chosen, deps.now())) {
@@ -455,8 +568,9 @@ export function createSwitcher(deps: SwitcherDeps) {
           }
         }
 
+        if (stopped || signal.aborted) return;
         const credential = await keyFor(account.id);
-        if (credential === undefined) return;
+        if (stopped || signal.aborted || credential === undefined) return;
         const replaced = withKey(input.request, credential.key);
         requests.set(replaced, {
           accountID: account.id,
@@ -477,9 +591,12 @@ export function createSwitcher(deps: SwitcherDeps) {
       const first = input.response;
       let response = first;
       try {
-        await api.init();
-        const state = requests.get(input.request);
         try {
+          const signal = input.request.signal;
+          if (stopped || signal.aborted) return;
+          await api.init();
+          if (stopped || signal.aborted) return;
+          const state = requests.get(input.request);
           const base = state?.template ?? cloneRequest(input.request);
           if (base === undefined) return;
           const tried = new Set<string>(state?.tried ?? []);
@@ -487,6 +604,7 @@ export function createSwitcher(deps: SwitcherDeps) {
           const reads: LimitReads = { slow: false };
 
           for (let step = 0; step <= accounts.length; step++) {
+            if (stopped || signal.aborted) return;
             if (response.status === 403) {
               if (response !== first) input.response = response;
               return;
@@ -494,7 +612,8 @@ export function createSwitcher(deps: SwitcherDeps) {
             if (response.status === 401) {
               markInvalid(accountID);
             } else if (response.status === 429 || response.status === 402) {
-              if (!(await noteLimit(accountID, response, reads))) {
+              if (!(await noteLimit(accountID, response, reads, signal))) {
+                if (stopped || signal.aborted) return;
                 if (response !== first) input.response = response;
                 return;
               }
@@ -503,7 +622,9 @@ export function createSwitcher(deps: SwitcherDeps) {
               return;
             }
 
+            if (stopped || signal.aborted) return;
             const target = await serialize(async () => {
+              if (stopped || signal.aborted) return undefined;
               const now = deps.now();
               const active = currentAccount();
               if (
@@ -521,12 +642,12 @@ export function createSwitcher(deps: SwitcherDeps) {
               await switchTo(next, `switched: ${cause}`, cause);
               return next;
             });
-            if (target === undefined) return;
+            if (stopped || signal.aborted || target === undefined) return;
             if (tried.has(target.id)) return;
             tried.add(target.id);
 
             const credential = await keyFor(target.id);
-            if (credential === undefined) return;
+            if (stopped || signal.aborted || credential === undefined) return;
             const template = cloneRequest(base);
             if (template === undefined) return;
             const superseded = response;
@@ -549,7 +670,9 @@ export function createSwitcher(deps: SwitcherDeps) {
      */
     async onRetry(input: RetryInput): Promise<void> {
       try {
+        if (stopped) return;
         await api.init();
+        if (stopped) return;
         const status = input.error.status;
         if (status !== 429 && status !== 402) return;
         if (accounts.length === 0) return;

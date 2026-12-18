@@ -99,11 +99,12 @@ function startSession(ctx: ExtensionContext): Session | undefined {
     },
     loadAccounts: () => accounts.load(),
     resolveKey: (accountID) => accounts.resolve(accountID),
-    readUsage: (credential) =>
+    readUsage: (credential, signal) =>
       fetchUsage(credential, {
         fetch: (url, init) => globalThis.fetch(url, init),
         url: DEFAULT_USAGE_URL,
         timeoutMs: DEFAULT_USAGE_TIMEOUT_MS,
+        signal,
       }),
     // Pi has no active credential among several; the transport alone decides.
     activate: async () => undefined,
@@ -116,12 +117,16 @@ function startSession(ctx: ExtensionContext): Session | undefined {
   registry.registerProvider(wrapped);
   void switcher.start().catch(() => undefined);
 
+  let disposed: Promise<void> | undefined;
   return {
     switcher,
-    async dispose() {
-      await switcher.stop();
-      accounts.dispose();
-      if (registry.getRegisteredNativeProvider(PROVIDER_ID) === wrapped) registry.unregisterProvider(PROVIDER_ID);
+    dispose() {
+      disposed ??= (async () => {
+        await switcher.stop();
+        accounts.dispose();
+        if (registry.getRegisteredNativeProvider(PROVIDER_ID) === wrapped) registry.unregisterProvider(PROVIDER_ID);
+      })();
+      return disposed;
     },
   };
 }
