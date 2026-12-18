@@ -71,6 +71,10 @@ interface RequestState {
 
 type IntervalHandle = ReturnType<typeof setInterval> & { unref?: () => void };
 
+type KeyOutcome =
+  | { readonly ok: true; readonly credential: UsageCredential | undefined }
+  | { readonly ok: false };
+
 const STICKY = "sticky: still has headroom";
 const STICKY_UNKNOWN = "sticky: usage unknown";
 const STARTUP = "startup: earliest monthly reset";
@@ -113,11 +117,16 @@ export function createSwitcher(deps: SwitcherDeps) {
   let lastSwitch: LastSwitch | null = null;
   let ready: Promise<void> | null = null;
   let startupPoll: Promise<void> | null = null;
+  let startupWait: Promise<void> | null = null;
+  let startupWaitDone = false;
   let timer: IntervalHandle | null = null;
   let polling: Promise<void> | null = null;
   let deciding: Promise<unknown> = Promise.resolve();
   let starting: Promise<void> | null = null;
+  let syncEpoch = 0;
+  let appliedSyncEpoch = 0;
   const requests = new WeakMap<Request, RequestState>();
+  const revisions = new WeakMap<Account, number>();
 
   const find = (id: string | null): Account | undefined =>
     id === null ? undefined : accounts.find((account) => account.id === id);
@@ -126,43 +135,79 @@ export function createSwitcher(deps: SwitcherDeps) {
     return find(current);
   }
 
+  function revisionOf(account: Account): number {
+    return revisions.get(account) ?? 0;
+  }
+
+  function bumpRevision(account: Account): void {
+    revisions.set(account, revisionOf(account) + 1);
+  }
+
   async function syncAccounts(): Promise<void> {
+    const epoch = ++syncEpoch;
     const infos = await deps.loadAccounts();
+    if (epoch < appliedSyncEpoch) return;
+    appliedSyncEpoch = epoch;
     const previous = new Map(accounts.map((account) => [account.id, account] as const));
-    accounts = infos.map((info) => {
+    const next = new Map<string, Account>();
+    for (const info of infos) {
+      const existing = next.get(info.id);
+      if (existing !== undefined) {
+        existing.label = info.label;
+        existing.disabled = info.disabled;
+        continue;
+      }
       const before = previous.get(info.id);
-      if (before === undefined) return createAccount(info);
-      before.label = info.label;
-      before.disabled = info.disabled;
-      return before;
-    });
+      if (before === undefined) {
+        next.set(info.id, createAccount(info));
+      } else {
+        before.label = info.label;
+        before.disabled = info.disabled;
+        next.set(info.id, before);
+      }
+    }
+    accounts = [...next.values()];
   }
 
   function recordUsage(account: Account, usage: Usage, now: number): void {
     account.usage = usage;
     account.checkedAt = now;
     account.invalidKey = false;
+    bumpRevision(account);
   }
 
-  async function pollOnce(): Promise<void> {
-    try {
-      await syncAccounts();
-    } catch {
-      return;
+  async function pollOnce(skipSync = false): Promise<void> {
+    if (!skipSync) {
+      const synced = await withDeadline(
+        syncAccounts().then(
+          () => true,
+          () => false,
+        ),
+        deps.options.usageTimeoutMs,
+        () => false,
+      );
+      if (!synced) return;
     }
     const now = deps.now();
-    const snapshot = [...accounts];
+    const snapshot = accounts.filter((account) => !account.disabled);
     await Promise.all(
       snapshot.map(async (account) => {
-        let credential: UsageCredential | undefined;
-        try {
-          credential = await deps.resolveKey(account.id);
-        } catch {
-          return;
-        }
+        const revision = revisionOf(account);
+        const resolved = await withDeadline<KeyOutcome>(
+          deps.resolveKey(account.id).then(
+            (credential): KeyOutcome => ({ ok: true, credential }),
+            (): KeyOutcome => ({ ok: false }),
+          ),
+          deps.options.usageTimeoutMs,
+          (): KeyOutcome => ({ ok: false }),
+        );
+        if (!resolved.ok) return;
+        const credential = resolved.credential;
         if (credential === undefined || credential.key === "") {
+          if (revisionOf(account) !== revision) return;
           account.invalidKey = true;
           account.checkedAt = now;
+          bumpRevision(account);
           return;
         }
         let result: UsageResult;
@@ -171,35 +216,43 @@ export function createSwitcher(deps: SwitcherDeps) {
         } catch {
           result = { type: "unavailable" };
         }
-        account.checkedAt = now;
+        // Discard stale poll results if a newer limit, auth failure, or usage read already updated this account.
+        if (revisionOf(account) !== revision) return;
         if (result.type === "usage") {
           recordUsage(account, result.usage, now);
         } else if (result.type === "invalid-key") {
           account.invalidKey = true;
+          account.checkedAt = now;
+          bumpRevision(account);
+        } else {
+          account.checkedAt = now;
         }
       }),
     );
   }
 
-  function refresh(): Promise<void> {
-    polling ??= pollOnce().finally(() => {
+  function refresh(skipSync = false): Promise<void> {
+    polling ??= pollOnce(skipSync).finally(() => {
       polling = null;
     });
     return polling;
   }
 
-  async function boot(): Promise<void> {
+  async function boot(): Promise<boolean> {
     try {
       await syncAccounts();
     } catch {
-      return;
+      return false;
     }
-    startupPoll = refresh();
+    startupPoll = refresh(true);
+    startupWait = null;
+    startupWaitDone = false;
     const stored = await deps.loadCurrent().catch(() => undefined);
-    if (stored !== undefined && accounts.some((account) => account.id === stored)) {
+    if (stored !== undefined && current === null && accounts.some((account) => account.id === stored)) {
       current = stored;
       currentReason = RESTORED;
     }
+    return true;
   }
 
   function withDeadline<T>(promise: Promise<T>, ms: number, onTimeout: () => T): Promise<T> {
@@ -217,9 +270,15 @@ export function createSwitcher(deps: SwitcherDeps) {
     });
   }
 
-  /** Waits for the startup poll, but never longer than the usage timeout. */
+  /** Waits for the startup poll at most once per startup, and never longer than the usage timeout. */
   function awaitStartupUsage(): Promise<void> {
-    return withDeadline(startupPoll ?? refresh(), deps.options.usageTimeoutMs, () => undefined);
+    if (startupWaitDone) return Promise.resolve();
+    startupWait ??= withDeadline(startupPoll ?? refresh(), deps.options.usageTimeoutMs, () => undefined).finally(
+      () => {
+        startupWaitDone = true;
+      },
+    );
+    return startupWait;
   }
 
   /** Runs a decision alone, so two failures cannot both switch and both announce it. */
@@ -254,7 +313,9 @@ export function createSwitcher(deps: SwitcherDeps) {
 
   function markInvalid(id: string | null): void {
     const account = find(id);
-    if (account !== undefined) account.invalidKey = true;
+    if (account === undefined) return;
+    account.invalidKey = true;
+    bumpRevision(account);
   }
 
   async function keyFor(id: string): Promise<UsageCredential | undefined> {
@@ -319,10 +380,12 @@ export function createSwitcher(deps: SwitcherDeps) {
     }
     if (result.type === "invalid-key") {
       account.invalidKey = true;
+      bumpRevision(account);
       return true;
     }
     const wait = retryAfterMs(response.headers.get("retry-after"), now);
     account.cooldownUntil = now + (wait ?? deps.options.fallbackCooldownMs);
+    bumpRevision(account);
     void refresh();
     return true;
   }
@@ -330,7 +393,9 @@ export function createSwitcher(deps: SwitcherDeps) {
   async function refreshIfStale(): Promise<boolean> {
     const now = deps.now();
     const stale = accounts.some(
-      (account) => account.checkedAt === null || now - account.checkedAt >= deps.options.pollIntervalMs,
+      (account) =>
+        !account.disabled &&
+        (account.checkedAt === null || now - account.checkedAt >= deps.options.pollIntervalMs),
     );
     if (!stale) return false;
     await refresh();
@@ -387,7 +452,12 @@ export function createSwitcher(deps: SwitcherDeps) {
   const api = {
     /** Loads accounts and the persisted current account. Safe to call repeatedly. */
     init(): Promise<void> {
-      ready ??= boot();
+      if (ready === null) {
+        const run = boot().then((ok) => {
+          if (!ok && ready === run) ready = null;
+        });
+        ready = run;
+      }
       return ready;
     },
 
