@@ -3,8 +3,9 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import type { Api, ApiKeyCredential, AuthPrompt, Model } from "@earendil-works/pi-ai";
+import type { Api, ApiKeyCredential, AuthPrompt, Model, Provider } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { createPiAccounts } from "../src/pi-accounts.ts";
 import goSwitch from "../src/pi.ts";
 
 /*
@@ -290,6 +291,110 @@ describe("accounts", () => {
 
     expect(await command()).toContain("No OpenCode Go keys are connected. Add one with /login opencode-go.");
   });
+
+  test("logging out of extra slots prunes excess empty slots and keeps one free slot", async () => {
+    fakeGo(new Set());
+    const third = "opencode-go-3";
+    const { runtime, registry, command } = await startedWith({
+      [GO]: credential(KEY_ONE, "one"),
+      [SECOND]: credential(KEY_TWO, "two"),
+      [third]: credential("fake-key-three-4d5e6f", "three"),
+    });
+
+    expect(await command()).toContain("OpenCode Go accounts (3 connected)");
+    expect(registry.getProvider(SECOND)).toBeDefined();
+    expect(registry.getProvider(third)).toBeDefined();
+    expect(registry.getProvider("opencode-go-4")).toBeDefined();
+
+    await runtime.logout(SECOND);
+    await runtime.logout(third);
+
+    expect(await command()).toContain("OpenCode Go accounts (1 connected)");
+    expect(registry.getProvider(SECOND)).toBeDefined();
+    expect(registry.getProvider(third)).toBeUndefined();
+    expect(registry.getProvider("opencode-go-4")).toBeUndefined();
+  });
+
+  test("getProviderAuth throwing skips unconfigured opencode-go and keeps configured slots with their last label", async () => {
+    const empty = await createRuntime({});
+    empty.registry.getProviderAuth = async () => {
+      throw new Error("credential store unavailable");
+    };
+    const emptyAccounts = createPiAccounts(empty.registry);
+    expect(await emptyAccounts.load()).toEqual([]);
+    emptyAccounts.dispose();
+
+    const configured = await createRuntime(BOTH);
+    const accounts = createPiAccounts(configured.registry);
+    expect(await accounts.load()).toEqual([
+      { id: GO, label: "one", disabled: false },
+      { id: SECOND, label: "two", disabled: false },
+    ]);
+
+    const originalGetProviderAuth = configured.registry.getProviderAuth.bind(configured.registry);
+    configured.registry.getProviderAuth = async (id: string) => {
+      if (id === SECOND) throw new Error("transient read failure");
+      return originalGetProviderAuth(id);
+    };
+
+    expect(await accounts.load()).toEqual([
+      { id: GO, label: "one", disabled: false },
+      { id: SECOND, label: "two", disabled: false },
+    ]);
+    accounts.dispose();
+  });
+
+  test("aborted login signal cancels before prompting and between prompts", async () => {
+    fakeGo(new Set());
+    const { runtime, command } = await startedWith({ [GO]: credential(KEY_ONE, "one") });
+    await command();
+
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("cancelled before start"));
+    let preCalls = 0;
+    await expect(
+      runtime.login(SECOND, "api_key", {
+        signal: preAborted.signal,
+        prompt: async () => {
+          preCalls += 1;
+          return KEY_TWO;
+        },
+        notify: () => undefined,
+      }),
+    ).rejects.toThrow("cancelled before start");
+    expect(preCalls).toBe(0);
+
+    const midAbort = new AbortController();
+    const promptedTypes: string[] = [];
+    await expect(
+      runtime.login(SECOND, "api_key", {
+        signal: midAbort.signal,
+        prompt: async (prompt: AuthPrompt) => {
+          promptedTypes.push(prompt.type);
+          midAbort.abort(new Error("cancelled after label"));
+          return "two";
+        },
+        notify: () => undefined,
+      }),
+    ).rejects.toThrow("cancelled after label");
+    expect(promptedTypes).toEqual(["text"]);
+  });
+
+  test("an empty or whitespace stored key resolves to undefined", async () => {
+    fakeGo(new Set());
+    const { registry, command } = await startedWith({
+      [GO]: credential(KEY_ONE, "one"),
+      [SECOND]: credential("", "empty"),
+      "opencode-go-3": credential("   ", "blank"),
+    });
+
+    const text = await command();
+    expect(text).toContain("OpenCode Go accounts (1 connected)");
+    expect(text).not.toContain("empty");
+    expect(text).not.toContain("blank");
+    expect(await registry.getProviderAuth(SECOND)).toBeUndefined();
+    expect(await registry.getProviderAuth("opencode-go-3")).toBeUndefined();
+  });
 });
 
 describe("provider registration", () => {
@@ -340,5 +445,39 @@ describe("provider registration", () => {
     await ask(registry);
     expect(sent[0]!.headers.get("x-other")).toBe("1");
     expect(await extension.tool()).toBe("Go Switch is not active in this session.");
+  });
+
+  test("leaves a pre-existing foreign slot provider untouched on start and dispose", async () => {
+    fakeGo(new Set());
+    const { registry } = await createRuntime({ [GO]: credential(KEY_ONE, "one") });
+    const refuse = (): never => {
+      throw new Error("foreign provider");
+    };
+    const foreign: Provider = {
+      id: SECOND,
+      name: "Foreign Provider",
+      auth: {
+        apiKey: {
+          name: "Foreign API key",
+          resolve: async () => undefined,
+        },
+      },
+      getModels: () => [],
+      stream: refuse,
+      streamSimple: refuse,
+    };
+    registry.registerProvider(foreign);
+
+    const extension = loadExtension(registry);
+    await extension.start();
+    await extension.command();
+
+    expect(registry.getProvider(SECOND)).toBe(foreign);
+    expect(registry.getProvider("opencode-go-3")).toBeDefined();
+
+    await extension.stop();
+
+    expect(registry.getProvider(SECOND)).toBe(foreign);
+    expect(registry.getProvider("opencode-go-3")).toBeUndefined();
   });
 });

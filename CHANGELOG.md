@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Fixed
+
+- Pi account slot management now prunes excess empty login slots after `/logout`, avoids overwriting or unregistering pre-existing foreign providers, skips unconfigured providers and preserves known labels when `getProviderAuth` throws, loads slot auth in parallel, honors `AbortSignal` during `/login`, and treats empty or whitespace-only stored keys as unconfigured.
+
 ## 26.11.2201 - 2026-11-22
 
 ### Added
