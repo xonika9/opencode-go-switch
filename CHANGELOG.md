@@ -12,6 +12,7 @@ All notable changes to this project are documented in this file. The format is b
 - OpenCode plugin options now guard against missing options objects, reject `0` for `fallbackCooldownMs`, and cap `pollIntervalMs`, `usageTimeoutMs`, and `fallbackCooldownMs` at `2147483647` ms so invalid or overflowing timer values fall back to defaults.
 - OpenCode connection loading now swaps the connection map atomically after parsing, handles missing or non-string labels, and treats `status: null` as enabled instead of disabled, preserving prior connections if a reload fails.
 - The OpenCode TUI plugin now catches errors from RPC subscription and toast rendering so an unavailable RPC contract or failing toast degrades to a no-op.
+- Pi account slot management now prunes excess empty login slots after `/logout`, avoids overwriting or unregistering pre-existing foreign providers, skips unconfigured providers and preserves known labels when `getProviderAuth` throws, loads slot auth in parallel, honors `AbortSignal` during `/login`, and treats empty or whitespace-only stored keys as unconfigured.
 
 ## 26.11.2201 - 2026-11-22
 
