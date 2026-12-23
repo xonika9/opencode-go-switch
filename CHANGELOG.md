@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+## 26.12.2301 - 2026-12-23
+
 ### Fixed
 
 - A host call that never answers (listing accounts, reading the stored choice, or resolving a key) no longer hangs requests, account switches, or shutdown: each wait is bounded by `usageTimeoutMs`, and cancelling a request or stopping the plugin ends it at once. A key lookup that times out does not mark the key invalid, and a startup that timed out is retried on the next request.

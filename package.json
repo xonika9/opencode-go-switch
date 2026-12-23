@@ -1,6 +1,6 @@
 {
   "name": "opencode-go-switch",
-  "version": "26.12.1801",
+  "version": "26.12.2301",
   "description": "Go Switch: an OpenCode plugin and Pi extension that keeps you on a working OpenCode Go subscription and switches accounts automatically when a quota runs out.",
   "type": "module",
   "license": "MIT",
