@@ -1,21 +1,18 @@
+import { DEFAULT_USAGE_TIMEOUT_MS, MAX_TIMEOUT_MS } from "./defaults.js";
 import type { Usage, UsageWindow } from "./types.js";
 
 const USAGE_PATH = "/zen/go/v1/usage";
 
 export const DEFAULT_USAGE_URL = `https://opencode.ai${USAGE_PATH}`;
-
-/** Enforced while reading the body, so a lying Content-Length cannot get past it. */
 export const MAX_USAGE_BYTES = 64 * 1024;
+export const ORG_HEADER = "x-opencode-org-id";
 
-const DEFAULT_TIMEOUT_MS = 5_000;
-const MAX_TIMEOUT_MS = 2_147_483_647;
 const RAW_ORG_CONTROL_CHARS = /[\x00-\x08\x0a-\x1f\x7f]/;
 const ORG_CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
 /** Maximum timestamp `Date#toISOString()` accepts without throwing `RangeError`. */
 const MAX_DATE_MS = 8_640_000_000_000_000;
 
-/** Upper bound on a `Retry-After` delay so extreme headers cannot lock an account indefinitely or overflow `Date`. */
 const MAX_RETRY_AFTER_MS = 30 * 24 * 60 * 60 * 1_000;
 
 const ISO_DATE_PREFIX = /^\d{4}-\d{2}-\d{2}/;
@@ -30,10 +27,8 @@ export type UsageResult =
 
 const unavailable: UsageResult = { type: "unavailable" };
 
-/** Credential metadata as OpenCode reports it; only a few keys are read, the rest is ignored. */
 export type CredentialMetadata = Readonly<Record<string, unknown>>;
 
-/** Everything a usage request needs from one resolved credential. */
 export interface UsageCredential {
   readonly key: string;
   readonly metadata?: CredentialMetadata | undefined;
@@ -87,15 +82,12 @@ export function parseUsage(input: unknown): Usage | null {
   return { rolling, weekly, monthly };
 }
 
-/** Minimal fetch shape, so callers and tests do not have to carry the full Bun `fetch` type. */
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 export interface FetchUsageOptions {
   readonly fetch: FetchLike;
-  /** Used unless the credential names its own server; must be `https:`. */
   readonly url: string;
   readonly timeoutMs: number;
-  readonly maxBytes?: number;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -113,10 +105,6 @@ function parseSafeHttpsUrl(raw: string): URL | null {
   return parsed;
 }
 
-/**
- * The usage URL for one credential, or null when it cannot be used safely. A credential that names a
- * server is read from that server's origin, so the key only ever travels to an https origin.
- */
 function usageUrl(credential: UsageCredential, configuredUrl: string): string | null {
   const server = credential.metadata?.server;
   if (server !== undefined && server !== null) {
@@ -132,22 +120,17 @@ function usageUrl(credential: UsageCredential, configuredUrl: string): string | 
   return parsed === null ? null : parsed.toString();
 }
 
-function normalizeMaxBytes(value: number | undefined): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return MAX_USAGE_BYTES;
-  return value;
-}
-
 function normalizeTimeoutMs(value: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_TIMEOUT_MS;
+  if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_USAGE_TIMEOUT_MS;
   return Math.min(MAX_TIMEOUT_MS, Math.max(1, Math.floor(value)));
 }
 
-function cancelBody(body: ReadableStream<Uint8Array> | null): void {
-  if (body === null) return;
+export function cancelBody(body: ReadableStream | null | undefined): void {
+  if (body == null) return;
   try {
     void body.cancel().catch(() => undefined);
   } catch {
-    // Ignore synchronous cancellation failures on locked or closed streams.
+    return;
   }
 }
 
@@ -155,11 +138,10 @@ function cancelReader(reader: ReadableStreamDefaultReader<Uint8Array>): void {
   try {
     void reader.cancel().catch(() => undefined);
   } catch {
-    // Ignore synchronous cancellation failures.
+    return;
   }
 }
 
-/** Reads at most `maxBytes` of the body and returns null when the limit or abort signal is reached. */
 async function readCapped(
   response: Response,
   maxBytes: number,
@@ -232,19 +214,11 @@ async function readCapped(
     signal.removeEventListener("abort", onAbort);
     try {
       reader.releaseLock();
-    } catch {
-      // Ignore lock release errors on custom or already-released readers.
-    }
+    } catch {}
   }
 
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size));
   } catch {
     return null;
   }
@@ -259,16 +233,12 @@ function requestHeaders(credential: UsageCredential): Record<string, string> {
   if (typeof orgID === "string" && !RAW_ORG_CONTROL_CHARS.test(orgID)) {
     const trimmed = orgID.trim();
     if (trimmed !== "" && !ORG_CONTROL_CHARS.test(trimmed)) {
-      headers["x-opencode-org-id"] = trimmed;
+      headers[ORG_HEADER] = trimmed;
     }
   }
   return headers;
 }
 
-/**
- * Reads one credential's usage. Returns a tagged result instead of throwing, and never puts the key in
- * a result or an error message.
- */
 export async function fetchUsage(
   credential: UsageCredential,
   options: FetchUsageOptions,
@@ -298,7 +268,6 @@ export async function fetchUsage(
       redirect: "manual",
       signal: controller.signal,
     });
-    // Release any late response body and suppress late rejections if the timeout or abort fires first.
     void fetchPromise.then(
       (late) => {
         if (stopped) cancelBody(late.body);
@@ -320,7 +289,7 @@ export async function fetchUsage(
       cancelBody(response.body);
       return unavailable;
     }
-    const text = await readCapped(response, normalizeMaxBytes(options.maxBytes), controller.signal);
+    const text = await readCapped(response, MAX_USAGE_BYTES, controller.signal);
     if (text === null) return unavailable;
     let parsed: unknown;
     try {
@@ -338,7 +307,6 @@ export async function fetchUsage(
   }
 }
 
-/** `Retry-After` in ms from now, accepting RFC 9110 delay-seconds and HTTP-date values. */
 export function retryAfterMs(header: string | null, now: number): number | null {
   if (header === null || !Number.isFinite(now)) return null;
   const trimmed = header.trim();

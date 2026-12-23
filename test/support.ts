@@ -1,12 +1,29 @@
+import { expect } from "bun:test";
 import { createSwitcher } from "../src/switcher.js";
 import type { Switcher, SwitcherOptions } from "../src/switcher.js";
-import type { AccountInfo, Usage, UsageWindow } from "../src/types.js";
+import { createAccount } from "../src/types.js";
+import type { Account, AccountInfo, Usage, UsageWindow } from "../src/types.js";
 import type { CredentialMetadata, UsageCredential, UsageResult } from "../src/usage.js";
 
 export const T0 = Date.parse("2026-11-18T12:00:00.000Z");
 export const MINUTE = 60_000;
 export const HOUR = 60 * MINUTE;
 export const DAY = 24 * HOUR;
+
+export function account(id: string, label: string, value: Usage | null = null): Account {
+  const created = createAccount({ id, label, disabled: false });
+  created.usage = value;
+  return created;
+}
+
+export function expectNoSecrets(secrets: readonly string[], ...values: readonly unknown[]): void {
+  for (const value of values) {
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    for (const secret of secrets) {
+      expect(text).not.toContain(secret);
+    }
+  }
+}
 
 export function win(percent: number, resetsAt: number | string | null = null): UsageWindow {
   const reset = typeof resetsAt === "string" ? Date.parse(resetsAt) : resetsAt;
@@ -77,17 +94,16 @@ export interface HarnessOptions {
   readonly options?: Partial<SwitcherOptions>;
   readonly activateFails?: boolean | string;
   readonly usageThrows?: boolean | string;
-  /** Accounts whose usage read never settles while the switcher runs. */
   readonly usageStalls?: readonly string[];
-  /** Per-account delay before a usage read answers, in milliseconds. */
   readonly usageDelayMs?: Readonly<Record<string, number>>;
   readonly onReadUsage?: (accountID: string) => void | Promise<void>;
-  /** Artificial delay before `loadAccounts` resolves, in milliseconds. */
   readonly loadAccountsDelayMs?: number;
   readonly unresolvable?: readonly string[];
   readonly resolveThrows?: boolean | string;
   readonly saveCurrentThrows?: boolean | string;
-  readonly loadAccountsFails?: boolean;
+  readonly onSaveCurrent?: (accountID: string) => void | Promise<void>;
+  readonly onActivate?: (accountID: string) => void | Promise<void>;
+  readonly onNotify?: (event: Notification) => void | Promise<void>;
   readonly loadAccountsThrows?: boolean;
   readonly loadAccounts?: (fallback: () => readonly AccountInfo[]) => Promise<readonly AccountInfo[]>;
   readonly resolveKey?: (
@@ -106,12 +122,8 @@ export interface Harness {
   readonly activated: string[];
   readonly notifications: Notification[];
   readonly saved: string[];
-  /** Account ids whose usage was read, in order. */
   readonly reads: string[];
-  /** Number of times `loadAccounts` was called. */
   loadCount(): number;
-  setLoadAccountsFails(fails: boolean): void;
-  /** Signals passed to `readUsage`, in order. */
   readonly readSignals: Array<{ readonly accountID: string; readonly signal: AbortSignal | undefined }>;
   stored(): string | undefined;
   setUsage(accountID: string, result: UsageResult): void;
@@ -144,7 +156,6 @@ export function createHarness(input: HarnessOptions): Harness {
   const notifications: Notification[] = [];
   const saved: string[] = [];
   const reads: string[] = [];
-  let loadAccountsFails = input.loadAccountsFails === true;
   let loads = 0;
   const readSignals: Array<{ readonly accountID: string; readonly signal: AbortSignal | undefined }> = [];
   let stored: string | undefined = input.stored;
@@ -180,7 +191,7 @@ export function createHarness(input: HarnessOptions): Harness {
       if ((input.loadAccountsDelayMs ?? 0) > 0) {
         await new Promise((resolve) => setTimeout(resolve, input.loadAccountsDelayMs));
       }
-      if (loadAccountsFails || loadAccountsThrows) throw new Error("account store unavailable");
+      if (loadAccountsThrows) throw new Error("account store unavailable");
       if (input.loadAccounts !== undefined) return await input.loadAccounts(defaultAccounts);
       return defaultAccounts();
     },
@@ -221,18 +232,21 @@ export function createHarness(input: HarnessOptions): Harness {
       return usageResults.get(account.id) ?? { type: "unavailable" };
     },
     activate: async (accountID) => {
+      await input.onActivate?.(accountID);
       const error = failure(input.activateFails, "activation refused");
       if (error !== null) throw new Error(error);
       activated.push(accountID);
     },
     loadCurrent: async () => stored,
     saveCurrent: async (accountID) => {
+      await input.onSaveCurrent?.(accountID);
       const error = failure(input.saveCurrentThrows, "storage write exploded");
       if (error !== null) throw new Error(error);
       stored = accountID;
       saved.push(accountID);
     },
     notify: async (event) => {
+      await input.onNotify?.(event);
       notifications.push({ label: event.label, reason: event.reason });
       const error = failure(input.notifyThrows, "notification exploded");
       if (error !== null) throw new Error(error);
@@ -261,9 +275,6 @@ export function createHarness(input: HarnessOptions): Harness {
     saved,
     reads,
     loadCount: () => loads,
-    setLoadAccountsFails: (fails) => {
-      loadAccountsFails = fails;
-    },
     readSignals,
     stored: () => stored,
     setUsage: (accountID, result) => usageResults.set(accountID, result),

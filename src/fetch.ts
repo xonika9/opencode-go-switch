@@ -1,9 +1,5 @@
 import type { Switcher } from "./switcher.js";
 
-/**
- * A fetch that runs every request through the switcher's hooks, for hosts that let a plugin supply the
- * transport instead of offering request and response hooks.
- */
 export function createSwitchingFetch(
   switcher: Switcher,
   providerID: string,

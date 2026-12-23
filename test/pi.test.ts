@@ -9,24 +9,20 @@ import type { ExtensionAPI, ToolAnnotations } from "@earendil-works/pi-coding-ag
 import { createSwitchingFetch } from "../src/fetch.js";
 import { createPiAccounts } from "../src/pi-accounts.js";
 import goSwitch from "../src/pi.js";
-import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION } from "../src/status.js";
-import { createHarness } from "./support.js";
-
-/*
- * The registry, the provider, and the protocol adapters are Pi's own; only the extension host around
- * them and the network are fake.
- */
+import { GO_ACCOUNTS_TOOL_DESCRIPTION } from "../src/status.js";
+import { createHarness, expectNoSecrets } from "./support.js";
 
 const GO = "opencode-go";
 const SECOND = "opencode-go-2";
 const KEY_ONE = "fake-key-one-9f8e7d";
 const KEY_TWO = "fake-key-two-1a2b3c";
+const EARLIER_RESET = "2098-01-01T00:00:00.000Z";
+const LATER_RESET = "2099-01-01T00:00:00.000Z";
 const LIMIT = JSON.stringify({
   type: "error",
   error: { type: "GoUsageLimitError", message: "Monthly usage limit reached" },
 });
 
-/** One model per protocol, with the header that protocol authenticates by. */
 const PROTOCOLS = [
   ["openai-completions", "authorization"],
   ["openai-responses", "authorization"],
@@ -83,7 +79,6 @@ interface Sent {
   readonly body: string;
 }
 
-/** The Go endpoint: usage for every key, 401 for invalid keys, and 429 for exhausted keys. */
 function fakeGo(limited: Set<string>, invalid: Set<string> = new Set()): Sent[] {
   const sent: Sent[] = [];
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -96,9 +91,8 @@ function fakeGo(limited: Set<string>, invalid: Set<string> = new Set()): Sent[] 
       (request.headers.get("authorization") ?? "").replace("Bearer ", "");
     if (url.pathname.endsWith("/usage")) {
       if (invalid.has(key)) return new Response("unauthorized", { status: 401 });
-      const open = { status: "ok", percent: 10, resetsAt: "2099-01-01T00:00:00.000Z" };
-      // The first account resets sooner, so it is the one a fresh start chooses.
-      const resetsAt = key === KEY_ONE ? "2098-01-01T00:00:00.000Z" : "2099-01-01T00:00:00.000Z";
+      const open = { status: "ok", percent: 10, resetsAt: LATER_RESET };
+      const resetsAt = key === KEY_ONE ? EARLIER_RESET : LATER_RESET;
       const monthly = limited.has(key)
         ? { status: "rate-limited", percent: 100, resetsAt }
         : { status: "ok", percent: 10, resetsAt };
@@ -128,7 +122,6 @@ async function createRuntime(credentials: Readonly<Record<string, ApiKeyCredenti
   return { store, runtime, registry: new ModelRegistry(runtime) };
 }
 
-/** Loads the extension into a session over the given registry. */
 function loadExtension(registry: ModelRegistry) {
   const handlers = new Map<string, Handler>();
   const notifications: string[] = [];
@@ -506,7 +499,6 @@ describe("accounts", () => {
     const sent = fakeGo(limited);
     const { runtime, registry, notifications } = await startedWith({ [GO]: credential(KEY_ONE, "one") });
 
-    // Establish `one` as current, then exhaust it.
     await ask(registry);
     limited.add(KEY_ONE);
     const failed = await ask(registry);
@@ -517,7 +509,6 @@ describe("accounts", () => {
       `Bearer ${KEY_ONE}`,
     ]);
 
-    // Connect a second account without invoking /go-accounts or go_accounts.
     const answers: Record<string, string> = { text: "two", secret: KEY_TWO };
     await runtime.login(SECOND, "api_key", {
       prompt: async (prompt: AuthPrompt) => answers[prompt.type] ?? "",
@@ -688,14 +679,12 @@ describe("accounts", () => {
     expect(before).toContain("three - exhausted: monthly");
     expect(await tool({ select: "two" })).toContain('Refused: "two" has an invalid key');
 
-    // Rotate opencode-go-2 via /login; opencode-go-3 stays exhausted.
     const answers: Record<string, string> = { text: "two", secret: KEY_TWO_ROTATED };
     await runtime.login(SECOND, "api_key", {
       prompt: async (prompt: AuthPrompt) => answers[prompt.type] ?? "",
       notify: () => undefined,
     });
 
-    // When account one hits a limit, the rotated slot is chosen and the unrotated exhausted slot is not.
     limited.add(KEY_ONE);
     await ask(registry);
 
@@ -1030,6 +1019,28 @@ describe("provider registration", () => {
     expect(intervals.cleared).toEqual([intervals.created[0]]);
   });
 
+  test("a throwing UI in one session does not prevent notifying another active session on switch", async () => {
+    const limited = new Set<string>();
+    fakeGo(limited);
+    const { registry } = await createRuntime(BOTH);
+    const first = loadExtension(registry);
+    const second = loadExtension(registry);
+
+    await first.start({
+      notify: () => {
+        throw new Error("ui crashed");
+      },
+    });
+    await second.start();
+    await second.command();
+    await ask(registry);
+
+    limited.add(KEY_ONE);
+    await ask(registry);
+
+    expect(second.notifications.at(-1)).toBe("Now using two (one monthly limit)");
+  });
+
   test("one unregisterProvider failure still unregisters remaining slots and the provider", async () => {
     fakeGo(new Set());
     const { registry } = await createRuntime(BOTH);
@@ -1144,11 +1155,10 @@ describe("provider registration", () => {
     expect(extension.notices.at(-1)).toEqual({ message: expected, level: "warning" });
     expect(await extension.tool()).toBe(expected);
     expect(extension.complete("")).toBeNull();
-    // Ensure real registry was untouched.
     expect(registry.getProvider(GO)).toBeDefined();
   });
 
-  test("reports unstarted session as inactive with warning severity", async () => {
+  test("command and tool report inactive before session_start and after session_shutdown", async () => {
     fakeGo(new Set());
     const { registry } = await createRuntime(BOTH);
     const extension = loadExtension(registry);
@@ -1160,15 +1170,6 @@ describe("provider registration", () => {
     });
     expect(await extension.tool()).toBe("Go Switch is not active in this session.");
     expect(extension.complete("")).toBeNull();
-  });
-
-  test("command and tool report inactive before session_start and after session_shutdown", async () => {
-    fakeGo(new Set());
-    const { registry } = await createRuntime(BOTH);
-    const extension = loadExtension(registry);
-
-    expect(await extension.command()).toBe("Go Switch is not active in this session.");
-    expect(await extension.tool()).toBe("Go Switch is not active in this session.");
 
     await extension.start();
     expect(await extension.command()).toContain("OpenCode Go accounts (2 connected)");
@@ -1191,7 +1192,7 @@ describe("command UX and shared contract", () => {
 
     await command("two");
     expect(notices.slice(-2)).toEqual([
-      { message: formatSwitchNotice("two", "explicitly selected"), level: "info" },
+      { message: "Now using two (explicitly selected)", level: "info" },
       { message: expect.stringContaining("current: two - explicitly selected"), level: "info" },
     ]);
 
@@ -1244,18 +1245,11 @@ describe("command UX and shared contract", () => {
 describe("key redaction", () => {
   const SENTINEL_ONE = "sentinel-secret-key-pi-one-999";
   const SENTINEL_TWO = "sentinel-secret-key-pi-two-888";
+  const SENTINELS = [SENTINEL_ONE, SENTINEL_TWO];
   const SENTINEL_BOTH = {
     [GO]: credential(SENTINEL_ONE, "one"),
     [SECOND]: credential(SENTINEL_TWO, "two"),
   };
-
-  function expectNoSentinels(...values: readonly unknown[]): void {
-    for (const value of values) {
-      const text = typeof value === "string" ? value : JSON.stringify(value);
-      expect(text).not.toContain(SENTINEL_ONE);
-      expect(text).not.toContain(SENTINEL_TWO);
-    }
-  }
 
   test("sentinel keys injected into getProviderAuth and fetch errors never leak into status, refusals, notifications, or state file", async () => {
     const { registry } = await createRuntime(SENTINEL_BOTH);
@@ -1276,14 +1270,14 @@ describe("key redaction", () => {
     const statusWhileAuthFails = await extension.tool();
     const unknownRefusal = await extension.tool({ select: "missing" });
     expect(unknownRefusal).toContain('Refused: no connected account is labelled "missing"');
-    expectNoSentinels(statusWhileAuthFails, unknownRefusal, extension.notifications);
+    expectNoSecrets(SENTINELS, statusWhileAuthFails, unknownRefusal, extension.notifications);
 
     failAuth = false;
     const selectTwo = await extension.command("two");
     expect(selectTwo).toContain("current: two - explicitly selected");
     const persisted = await readFile(join(agentDir, "opencode-go-switch.json"), "utf8");
     expect(JSON.parse(persisted)).toEqual({ current: SECOND });
-    expectNoSentinels(selectTwo, persisted, extension.notifications);
+    expectNoSecrets(SENTINELS, selectTwo, persisted, extension.notifications);
   });
 
   test("refusals, notifications, and opencode-go-switch.json never contain sentinel keys after a limit switch", async () => {
@@ -1293,8 +1287,8 @@ describe("key redaction", () => {
       const url = new URL(request.url);
       const key = (request.headers.get("authorization") ?? "").replace("Bearer ", "");
       if (url.pathname.endsWith("/usage")) {
-        const open = { status: "ok", percent: 10, resetsAt: "2099-01-01T00:00:00.000Z" };
-        const resetsAt = key === SENTINEL_ONE ? "2098-01-01T00:00:00.000Z" : "2099-01-01T00:00:00.000Z";
+        const open = { status: "ok", percent: 10, resetsAt: LATER_RESET };
+        const resetsAt = key === SENTINEL_ONE ? EARLIER_RESET : LATER_RESET;
         const monthly = limited.has(key)
           ? { status: "rate-limited", percent: 100, resetsAt }
           : { status: "ok", percent: 10, resetsAt };
@@ -1315,6 +1309,6 @@ describe("key redaction", () => {
 
     const persisted = await readFile(join(agentDir, "opencode-go-switch.json"), "utf8");
     expect(JSON.parse(persisted)).toEqual({ current: SECOND });
-    expectNoSentinels(exhaustedRefusal, cmdOutput, notifications, persisted);
+    expectNoSecrets(SENTINELS, exhaustedRefusal, cmdOutput, notifications, persisted);
   });
 });

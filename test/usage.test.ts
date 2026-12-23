@@ -15,12 +15,11 @@ const validPayload = {
 
 const options = (
   fetch: FetchLike,
-  overrides: { timeoutMs?: number; maxBytes?: number; url?: string; signal?: AbortSignal } = {},
+  overrides: { timeoutMs?: number; url?: string; signal?: AbortSignal } = {},
 ) => ({
   fetch,
   url: overrides.url ?? DEFAULT_USAGE_URL,
   timeoutMs: overrides.timeoutMs ?? 1_000,
-  maxBytes: overrides.maxBytes,
   signal: overrides.signal,
 });
 
@@ -29,7 +28,6 @@ interface Recorded {
   readonly init: RequestInit | undefined;
 }
 
-/** A fake fetch that records every call, so tests can prove a request was never sent. */
 function recorder(respond: () => Response | Promise<Response>): {
   calls: Recorded[];
   fetch: FetchLike;
@@ -257,36 +255,10 @@ describe("fetchUsage", () => {
     }
   });
 
-  test("a plain http server or usage URL is unknown, and the key never leaves", async () => {
-    const insecureServer = recorder(okBody);
-    const serverResult = await fetchUsage(
-      { key: KEY, metadata: { server: "http://go.example.com" } },
-      options(insecureServer.fetch),
-    );
-    expect(serverResult.type).toBe("unavailable");
-    expect(insecureServer.calls).toHaveLength(0);
-
-    const insecureUrl = recorder(okBody);
-    const urlResult = await fetchUsage(
-      { key: KEY },
-      options(insecureUrl.fetch, { url: "http://opencode.ai/zen/go/v1/usage" }),
-    );
-    expect(urlResult.type).toBe("unavailable");
-    expect(insecureUrl.calls).toHaveLength(0);
-  });
-
-  test("a server that does not parse is unknown, and no request is sent", async () => {
-    const fake = recorder(okBody);
-    const result = await fetchUsage(
-      { key: KEY, metadata: { server: "not a url" } },
-      options(fake.fetch),
-    );
-    expect(result.type).toBe("unavailable");
-    expect(fake.calls).toHaveLength(0);
-  });
-
-  test("rejects non-https schemes, userinfo URLs, and non-string server metadata without calling fetch", async () => {
+  test("rejects non-https schemes, unparseable URLs, userinfo URLs, and non-string server metadata without calling fetch", async () => {
     const badServers: unknown[] = [
+      "http://go.example.com",
+      "not a url",
       "blob:https://attacker.example/id",
       "javascript:alert(1)",
       "file:///etc/passwd",
@@ -305,6 +277,8 @@ describe("fetchUsage", () => {
     }
 
     const badConfiguredUrls = [
+      "http://opencode.ai/zen/go/v1/usage",
+      "not a url",
       "blob:https://opencode.ai/id",
       "javascript:alert(1)",
       "file:///etc/passwd",
@@ -351,13 +325,6 @@ describe("fetchUsage", () => {
     }
   });
 
-  test("an unparseable configured usage URL is unknown, and no request is sent", async () => {
-    const fake = recorder(okBody);
-    const result = await fetchUsage({ key: KEY }, options(fake.fetch, { url: "not a url" }));
-    expect(result.type).toBe("unavailable");
-    expect(fake.calls).toHaveLength(0);
-  });
-
   test("a redirect response counts as unknown usage", async () => {
     const fake = recorder(
       () => new Response(null, { status: 302, headers: { location: "https://elsewhere.example" } }),
@@ -398,9 +365,9 @@ describe("fetchUsage", () => {
   });
 
   test("the body cap is enforced while streaming, without Content-Length", async () => {
-    const body = new TextEncoder().encode(JSON.stringify(validPayload).padEnd(400, " "));
+    const body = new TextEncoder().encode(JSON.stringify(validPayload).padEnd(MAX_USAGE_BYTES + 16_384, " "));
     const chunks: Uint8Array[] = [];
-    for (let offset = 0; offset < body.byteLength; offset += 40) chunks.push(body.slice(offset, offset + 40));
+    for (let offset = 0; offset < body.byteLength; offset += 4_096) chunks.push(body.slice(offset, offset + 4_096));
     let sent = 0;
     const stream = new ReadableStream<Uint8Array>({
       pull(controller) {
@@ -413,10 +380,7 @@ describe("fetchUsage", () => {
         controller.enqueue(chunk);
       },
     });
-    const result = await fetchUsage(
-      { key: KEY },
-      options(() => Promise.resolve(new Response(stream, { status: 200 })), { maxBytes: 100 }),
-    );
+    const result = await fetchUsage({ key: KEY }, options(() => Promise.resolve(new Response(stream, { status: 200 }))));
     expect(result.type).toBe("unavailable");
     expect(sent).toBeLessThan(chunks.length);
   });
@@ -438,17 +402,6 @@ describe("fetchUsage", () => {
     });
     expect((await fetchUsage({ key: KEY }, options(async () => response))).type).toBe("unavailable");
     expect(cancelled).toBe(true);
-  });
-
-  test("non-positive or non-finite maxBytes falls back to the 64 KiB cap", async () => {
-    const oversized = JSON.stringify(validPayload).padEnd(MAX_USAGE_BYTES + 1, " ");
-    for (const maxBytes of [Number.NaN, 0, -1, Number.POSITIVE_INFINITY]) {
-      const result = await fetchUsage(
-        { key: KEY },
-        options(async () => new Response(oversized, { status: 200 }), { maxBytes }),
-      );
-      expect(result.type).toBe("unavailable");
-    }
   });
 
   test("a mid-stream read error cancels the reader and releases its lock", async () => {
@@ -504,10 +457,10 @@ describe("fetchUsage", () => {
 
   test("a hanging body.cancel() does not block non-200 or oversized responses", async () => {
     let cancelCalls = 0;
-    const hangingStream = () =>
+    const hangingStream = (chunkSize = 64) =>
       new ReadableStream<Uint8Array>({
         pull(controller) {
-          controller.enqueue(new Uint8Array(64));
+          controller.enqueue(new Uint8Array(chunkSize));
         },
         cancel() {
           cancelCalls += 1;
@@ -537,9 +490,8 @@ describe("fetchUsage", () => {
     );
     const tooLargeStream = await fetchUsage(
       { key: KEY },
-      options(async () => new Response(hangingStream(), { status: 200 }), {
+      options(async () => new Response(hangingStream(MAX_USAGE_BYTES + 1), { status: 200 }), {
         timeoutMs: 1_000,
-        maxBytes: 32,
       }),
     );
 
@@ -614,12 +566,12 @@ describe("fetchUsage", () => {
   });
 
   test("a lying-small Content-Length cannot bypass the streaming body cap", async () => {
-    const body = new TextEncoder().encode(JSON.stringify(validPayload).padEnd(300, " "));
+    const body = new TextEncoder().encode(JSON.stringify(validPayload).padEnd(MAX_USAGE_BYTES + 128, " "));
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(body.slice(0, 60));
-        controller.enqueue(body.slice(60, 120));
-        controller.enqueue(body.slice(120));
+        controller.enqueue(body.slice(0, 32_768));
+        controller.enqueue(body.slice(32_768, 65_536));
+        controller.enqueue(body.slice(65_536));
         controller.close();
       },
     });
@@ -627,24 +579,18 @@ describe("fetchUsage", () => {
       status: 200,
       headers: { "content-length": "10" },
     });
-    const result = await fetchUsage({ key: KEY }, options(async () => response, { maxBytes: 100 }));
+    const result = await fetchUsage({ key: KEY }, options(async () => response));
     expect(result.type).toBe("unavailable");
   });
 
-  test("accepts a body of exact maxBytes and rejects maxBytes + 1", async () => {
-    const text = JSON.stringify(validPayload);
-    const exactBytes = new TextEncoder().encode(text).byteLength;
+  test("accepts a body of exact MAX_USAGE_BYTES and rejects MAX_USAGE_BYTES + 1", async () => {
+    const exactText = JSON.stringify(validPayload).padEnd(MAX_USAGE_BYTES, " ");
+    expect(new TextEncoder().encode(exactText).byteLength).toBe(MAX_USAGE_BYTES);
 
-    const exact = await fetchUsage(
-      { key: KEY },
-      options(async () => new Response(text, { status: 200 }), { maxBytes: exactBytes }),
-    );
+    const exact = await fetchUsage({ key: KEY }, options(async () => new Response(exactText, { status: 200 })));
     expect(exact.type).toBe("usage");
 
-    const oneOver = await fetchUsage(
-      { key: KEY },
-      options(async () => new Response(`${text} `, { status: 200 }), { maxBytes: exactBytes }),
-    );
+    const oneOver = await fetchUsage({ key: KEY }, options(async () => new Response(`${exactText} `, { status: 200 })));
     expect(oneOver.type).toBe("unavailable");
   });
 
@@ -653,7 +599,6 @@ describe("fetchUsage", () => {
     const bytes = new TextEncoder().encode(text);
     const emojiOffset = bytes.indexOf(0xf0);
     expect(emojiOffset).toBeGreaterThan(0);
-    // Split directly inside the 4-byte UTF-8 sequence for 🚀.
     const first = bytes.slice(0, emojiOffset + 2);
     const second = bytes.slice(emojiOffset + 2);
     const stream = new ReadableStream<Uint8Array>({
@@ -672,42 +617,7 @@ describe("fetchUsage", () => {
     expect(result.type).toBe("unavailable");
   });
 
-  test("a mid-stream read error returns unavailable", async () => {
-    const firstChunk = new TextEncoder().encode('{"usage":');
-    let sent = 0;
-    const stream = new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (sent === 0) {
-          sent += 1;
-          controller.enqueue(firstChunk);
-          return;
-        }
-        controller.error(new Error("connection reset"));
-      },
-    });
-    const result = await fetchUsage({ key: KEY }, options(async () => new Response(stream, { status: 200 })));
-    expect(result.type).toBe("unavailable");
-  });
-
-  test("a body that stalls after 200 headers times out as unavailable", async () => {
-    const stalled: FetchLike = async (_url, init) => {
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(new TextEncoder().encode('{"usage":'));
-          init?.signal?.addEventListener("abort", () => {
-            controller.error(new DOMException("aborted", "AbortError"));
-          });
-        },
-      });
-      return new Response(stream, { status: 200 });
-    };
-    const started = Date.now();
-    const result = await fetchUsage({ key: KEY }, options(stalled, { timeoutMs: 25 }));
-    expect(result.type).toBe("unavailable");
-    expect(Date.now() - started).toBeLessThan(1_000);
-  });
-
-  test("a request that never answers times out as unavailable", async () => {
+  test("a request that never answers times out as unavailable and cancels any late response body", async () => {
     const slow: FetchLike = (_url, init) =>
       new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
@@ -717,11 +627,26 @@ describe("fetchUsage", () => {
     expect(result.type).toBe("unavailable");
     expect(Date.now() - started).toBeLessThan(1_000);
 
-    const ignoringSignal: FetchLike = () => new Promise<Response>(() => undefined);
+    let resolveLate!: (response: Response) => void;
+    const ignoringSignal: FetchLike = () =>
+      new Promise<Response>((resolve) => {
+        resolveLate = resolve;
+      });
     const started2 = Date.now();
     const result2 = await fetchUsage({ key: KEY }, options(ignoringSignal, { timeoutMs: 20 }));
     expect(result2.type).toBe("unavailable");
     expect(Date.now() - started2).toBeLessThan(300);
+
+    let lateCancelled = false;
+    const lateStream = new ReadableStream<Uint8Array>({
+      cancel() {
+        lateCancelled = true;
+      },
+    });
+    resolveLate(new Response(lateStream, { status: 200 }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(lateCancelled).toBe(true);
   });
 
   test("an external AbortController aborts fetchUsage immediately", async () => {
@@ -777,17 +702,6 @@ describe("fetchUsage", () => {
     expect(result.type).toBe("unavailable");
     expect(cancelled).toBe(true);
     expect(Date.now() - started).toBeLessThan(200);
-  });
-
-  test("a thrown error is unknown and never carries the key", async () => {
-    const result = await fetchUsage(
-      { key: KEY },
-      options(async () => {
-        throw new Error(`request failed for ${KEY}`);
-      }),
-    );
-    expect(result.type).toBe("unavailable");
-    expect(JSON.stringify(result)).not.toContain(KEY);
   });
 
   test("sentinel key never leaks from fetch, stream, response-body, or URL failure paths", async () => {

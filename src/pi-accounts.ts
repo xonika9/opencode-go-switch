@@ -1,12 +1,10 @@
 import type { ApiKeyAuth, AuthResult, Provider } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { normalizeKey, sanitizeLabel } from "./switcher.js";
+import { normalizeKey, sanitizeLabel } from "./sanitize.js";
 import type { AccountInfo } from "./types.js";
 
 export const PROVIDER_ID = "opencode-go";
-/** Accounts Pi can hold: its own OpenCode Go login plus the extra slots. */
 const MAX_ACCOUNTS = 20;
-/** Where the account name lives in a Pi credential, beside the key. */
 const LABEL_ENV = "OPENCODE_GO_LABEL";
 
 type Registry = Pick<
@@ -20,7 +18,6 @@ type Registry = Pick<
   | "unregisterProvider"
 >;
 
-/** Login that asks for the account's name as well as its key. */
 export function withNamedLogin(auth: ApiKeyAuth): ApiKeyAuth {
   return {
     ...auth,
@@ -37,7 +34,7 @@ export function withNamedLogin(auth: ApiKeyAuth): ApiKeyAuth {
       const key = normalizeKey(rawKey);
       if (key === undefined) throw new Error("API key contains invalid characters");
       const label = sanitizeLabel(rawLabel);
-      if ((label !== "" && (label === key || label.includes(key))) || rawLabel.includes(key)) {
+      if (label.includes(key) || rawLabel.includes(key)) {
         throw new Error("Account name must not contain the API key");
       }
       return label === ""
@@ -47,7 +44,6 @@ export function withNamedLogin(auth: ApiKeyAuth): ApiKeyAuth {
   };
 }
 
-/** A provider without models: it exists so that `/login` can store one more key. */
 function createSlot(id: string, number: number): Provider {
   const refuse = (): never => {
     throw new Error(`${id} only stores an account; use a model of ${PROVIDER_ID}`);
@@ -91,11 +87,10 @@ export function createPiAccounts(registry: Registry) {
     try {
       registry.unregisterProvider(id);
     } catch {
-      // One slot failing to unregister must not leave remaining slots registered.
+      return;
     }
   }
 
-  /** Registers every slot that holds a key, plus one free slot to log the next account in to. */
   function syncSlots(): string[] {
     const connected: string[] = [];
     let offered = false;
@@ -139,7 +134,6 @@ export function createPiAccounts(registry: Registry) {
             auth = await registry.getProviderAuth(id);
           } catch {
             if (!registry.getProviderAuthStatus(id).configured) return undefined;
-            // A configured account whose key could not be read right now is still an account.
             return { id, label: labels.get(id) ?? id, disabled: false };
           }
           if (auth === undefined) {

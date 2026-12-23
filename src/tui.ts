@@ -15,7 +15,7 @@ export default Plugin.define({
             variant: "info",
           });
         } catch {
-          // A failing toast must not break the RPC event listener.
+          return;
         }
       });
     } catch {

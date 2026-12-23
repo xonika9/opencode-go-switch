@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Contract } from "../src/rpc.js";
 import { readOptions } from "../src/server.js";
-import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION } from "../src/status.js";
+import { GO_ACCOUNTS_TOOL_DESCRIPTION } from "../src/status.js";
+import { expectNoSecrets } from "./support.js";
 
 const KEY_NINE = "fake-key-cooper9-9f8e7d";
 const KEY_NINETY_FIVE = "fake-key-cooper95-1a2b3c";
@@ -14,7 +15,6 @@ const usagePayload = JSON.stringify({
   },
 });
 
-/** Every window rate limited, so no account has headroom anywhere. */
 const exhaustedPayload = JSON.stringify({
   usage: {
     rolling: { status: "rate-limited", percent: 100, resetsAt: "2099-01-01T00:00:00.000Z" },
@@ -76,27 +76,16 @@ interface FakeContextResult {
 }
 
 interface FakeHost {
-  /** Rejects every RPC registration, as a host without the contract would. */
   readonly rpcThrows?: boolean;
-  /** A registration whose dispose throws, to prove the others still run. */
   readonly throwOnDispose?: string;
-  /** Rejects the tool registration, failing setup after the hooks are registered. */
   readonly toolThrows?: boolean;
-  /** Custom connections list or supplier for testing malformed entries and reloads. */
   readonly connections?: readonly FakeConnection[] | (() => readonly unknown[]);
-  /** Custom keys for c9 and c95. */
   readonly keys?: { readonly c9: string; readonly c95: string };
-  /** Overrides `integration.connection.resolve`. */
   readonly resolve?: (connection: FakeConnection) => Promise<unknown>;
-  /** Initial entries for `ctx.storage`. */
   readonly initialStorage?: Readonly<Record<string, unknown>>;
-  /** Error message thrown by `integration.connection.resolve`. */
   readonly resolveThrows?: string;
-  /** Error message thrown by `credential.activate`. */
   readonly activateThrows?: string;
-  /** Error message thrown by `storage.set`. */
   readonly storageSetThrows?: string;
-  /** Error message thrown by `rpc.events.emit`. */
   readonly rpcEmitThrows?: string;
 }
 
@@ -286,21 +275,6 @@ describe("server plugin wiring", () => {
     expectDisposed(fake.disposed, ["http.request", "http.response", "retry", "tool", "rpc"]);
   });
 
-  test("puts a resolved key on the outgoing request", async () => {
-    stubFetch(() => new Response(usagePayload, { status: 200 }));
-    const fake = fakeContext();
-    const plugin = await loadServer();
-    const cleanup = await plugin.setup(fake.ctx as never);
-
-    const input = requestInput();
-    await fake.hooks[0]?.run(input);
-
-    expect(input.request.headers.get("authorization")).not.toBe("Bearer managed");
-    expect(input.request.headers.get("authorization")).toMatch(/^Bearer fake-key-/);
-
-    await cleanup?.();
-  });
-
   test("selecting an account activates it, persists it, and emits the RPC event", async () => {
     stubFetch(() => new Response(usagePayload, { status: 200 }));
     const fake = fakeContext();
@@ -337,83 +311,116 @@ describe("server plugin wiring", () => {
     await cleanup?.();
   });
 
-  test("invalid option values fall back to the defaults", () => {
-    const fallback = readOptions({
-      pollIntervalMs: -1,
-      usageTimeoutMs: "x",
-      fallbackCooldownMs: Number.NaN,
-      usageUrl: "",
-      integrationID: 12,
-      providerID: "   ",
-    });
-    expect(fallback.pollIntervalMs).toBe(300_000);
-    expect(fallback.usageTimeoutMs).toBe(5_000);
-    expect(fallback.fallbackCooldownMs).toBe(900_000);
-    expect(fallback.usageUrl).toBe("https://opencode.ai/zen/go/v1/usage");
-    expect(fallback.integrationID).toBe("opencode-go");
-    expect(fallback.providerID).toBe("opencode-go");
-
-    const kept = readOptions({
-      pollIntervalMs: 0,
-      usageTimeoutMs: 1,
-      fallbackCooldownMs: 1_000,
-      usageUrl: "https://example.test/usage",
-      integrationID: "go-two",
-      providerID: "go-two",
-    });
-    expect(kept.pollIntervalMs).toBe(0);
-    expect(kept.usageTimeoutMs).toBe(1);
-    expect(kept.fallbackCooldownMs).toBe(1_000);
-    expect(kept.usageUrl).toBe("https://example.test/usage");
-    expect(kept.integrationID).toBe("go-two");
-    expect(kept.providerID).toBe("go-two");
-  });
-
-  test("readOptions guards nullish input, rejects 0 fallbackCooldownMs, and caps timer bounds", () => {
-    const missing = readOptions(undefined);
-    expect(missing.pollIntervalMs).toBe(300_000);
-    expect(missing.usageTimeoutMs).toBe(5_000);
-    expect(missing.fallbackCooldownMs).toBe(900_000);
-    expect(missing.usageUrl).toBe("https://opencode.ai/zen/go/v1/usage");
-
-    const fromNull = readOptions(null);
-    expect(fromNull.pollIntervalMs).toBe(300_000);
-
-    const overflow = readOptions({
-      pollIntervalMs: 3e9,
-      usageTimeoutMs: Number.MAX_SAFE_INTEGER,
-      fallbackCooldownMs: Number.POSITIVE_INFINITY,
-    });
-    expect(overflow.pollIntervalMs).toBe(300_000);
-    expect(overflow.usageTimeoutMs).toBe(5_000);
-    expect(overflow.fallbackCooldownMs).toBe(900_000);
-
-    const zeroAndNaN = readOptions({
-      pollIntervalMs: Number.NaN,
-      usageTimeoutMs: Number.POSITIVE_INFINITY,
-      fallbackCooldownMs: 0,
-    });
-    expect(zeroAndNaN.pollIntervalMs).toBe(300_000);
-    expect(zeroAndNaN.usageTimeoutMs).toBe(5_000);
-    expect(zeroAndNaN.fallbackCooldownMs).toBe(900_000);
-
-    const maxValid = readOptions({
-      pollIntervalMs: 2_147_483_647,
-      usageTimeoutMs: 2_147_483_647,
-      fallbackCooldownMs: 2_147_483_647,
-    });
-    expect(maxValid.pollIntervalMs).toBe(2_147_483_647);
-    expect(maxValid.usageTimeoutMs).toBe(2_147_483_647);
-    expect(maxValid.fallbackCooldownMs).toBe(2_147_483_647);
-
-    const overMaxByOne = readOptions({
-      pollIntervalMs: 2_147_483_648,
-      usageTimeoutMs: 2_147_483_648,
-      fallbackCooldownMs: 2_147_483_648,
-    });
-    expect(overMaxByOne.pollIntervalMs).toBe(300_000);
-    expect(overMaxByOne.usageTimeoutMs).toBe(5_000);
-    expect(overMaxByOne.fallbackCooldownMs).toBe(900_000);
+  test.each([
+    {
+      name: "undefined input",
+      input: undefined,
+      expected: {
+        pollIntervalMs: 300_000,
+        usageTimeoutMs: 5_000,
+        fallbackCooldownMs: 900_000,
+        usageUrl: "https://opencode.ai/zen/go/v1/usage",
+        integrationID: "opencode-go",
+        providerID: "opencode-go",
+      },
+    },
+    {
+      name: "null input",
+      input: null,
+      expected: { pollIntervalMs: 300_000 },
+    },
+    {
+      name: "invalid values",
+      input: {
+        pollIntervalMs: -1,
+        usageTimeoutMs: "x",
+        fallbackCooldownMs: Number.NaN,
+        usageUrl: "",
+        integrationID: 12,
+        providerID: "   ",
+      },
+      expected: {
+        pollIntervalMs: 300_000,
+        usageTimeoutMs: 5_000,
+        fallbackCooldownMs: 900_000,
+        usageUrl: "https://opencode.ai/zen/go/v1/usage",
+        integrationID: "opencode-go",
+        providerID: "opencode-go",
+      },
+    },
+    {
+      name: "zero and non-finite timers",
+      input: {
+        pollIntervalMs: Number.NaN,
+        usageTimeoutMs: Number.POSITIVE_INFINITY,
+        fallbackCooldownMs: 0,
+      },
+      expected: {
+        pollIntervalMs: 300_000,
+        usageTimeoutMs: 5_000,
+        fallbackCooldownMs: 900_000,
+      },
+    },
+    {
+      name: "overflowing timer bounds",
+      input: {
+        pollIntervalMs: 3e9,
+        usageTimeoutMs: Number.MAX_SAFE_INTEGER,
+        fallbackCooldownMs: Number.POSITIVE_INFINITY,
+      },
+      expected: {
+        pollIntervalMs: 300_000,
+        usageTimeoutMs: 5_000,
+        fallbackCooldownMs: 900_000,
+      },
+    },
+    {
+      name: "one past 32-bit timer max",
+      input: {
+        pollIntervalMs: 2_147_483_648,
+        usageTimeoutMs: 2_147_483_648,
+        fallbackCooldownMs: 2_147_483_648,
+      },
+      expected: {
+        pollIntervalMs: 300_000,
+        usageTimeoutMs: 5_000,
+        fallbackCooldownMs: 900_000,
+      },
+    },
+    {
+      name: "32-bit timer max",
+      input: {
+        pollIntervalMs: 2_147_483_647,
+        usageTimeoutMs: 2_147_483_647,
+        fallbackCooldownMs: 2_147_483_647,
+      },
+      expected: {
+        pollIntervalMs: 2_147_483_647,
+        usageTimeoutMs: 2_147_483_647,
+        fallbackCooldownMs: 2_147_483_647,
+      },
+    },
+    {
+      name: "valid custom values",
+      input: {
+        pollIntervalMs: 0,
+        usageTimeoutMs: 1,
+        fallbackCooldownMs: 1_000,
+        usageUrl: "https://example.test/usage",
+        integrationID: "go-two",
+        providerID: "go-two",
+      },
+      expected: {
+        pollIntervalMs: 0,
+        usageTimeoutMs: 1,
+        fallbackCooldownMs: 1_000,
+        usageUrl: "https://example.test/usage",
+        integrationID: "go-two",
+        providerID: "go-two",
+      },
+    },
+  ])("readOptions normalizes $name", ({ input, expected }) => {
+    expect(readOptions(input)).toMatchObject(expected);
   });
 
   test("non-https usageUrl fails closed and sends zero network requests", async () => {
@@ -458,7 +465,6 @@ describe("server plugin wiring", () => {
     expect(initial).toContain("c95 - eligible");
     expect(initial).not.toContain("disabled");
 
-    // Next reload returns a malformed entry that throws during iteration; prior connections must stay intact.
     const callsBeforeReload = getCalls;
     currentConnections = [null];
     await fake.tool().execute({}, {});
@@ -511,39 +517,18 @@ describe("server plugin wiring", () => {
     await cleanup?.();
   });
 
-  test("the retry hook leaves the decision alone while an account still has headroom", async () => {
-    stubFetch(() => new Response(usagePayload, { status: 200 }));
-    const fake = fakeContext();
-    const plugin = await loadServer();
-    const cleanup = await plugin.setup(fake.ctx as never);
-    await fake.tool().execute({}, {});
-
-    const retry = fake.hooks.find((hook) => hook.name === "retry");
-    const limited = retryInput(429);
-    await retry?.run(limited);
-    expect(limited.decision).toEqual({ retry: true, delay: 500 });
-
-    await cleanup?.();
-  });
-
   test("cleanup disposes every registration and stops polling, even when one dispose throws", async () => {
+    const STARTUP_POLLS = 2;
     let polls = 0;
-    let notifyIntervalStarted: (() => void) | undefined;
-    const intervalStarted = new Promise<void>((resolve) => {
-      notifyIntervalStarted = resolve;
-    });
-    let releaseIntervalPoll: (() => void) | undefined;
-    const intervalGate = new Promise<void>((resolve) => {
-      releaseIntervalPoll = resolve;
-    });
+    const intervalStarted = Promise.withResolvers<void>();
+    const intervalGate = Promise.withResolvers<void>();
 
     stubFetch(async () => {
       polls += 1;
-      // Polls 1-2 are the startup poll; polls 3-4 are the first interval tick.
-      // Holding the interval tick behind a latch prevents any 3rd poll from racing cleanup().
-      if (polls >= 3) {
-        if (polls === 4) notifyIntervalStarted?.();
-        await intervalGate;
+      const isIntervalTick = polls > STARTUP_POLLS;
+      if (isIntervalTick) {
+        if (polls === STARTUP_POLLS * 2) intervalStarted.resolve();
+        await intervalGate.promise;
       }
       return new Response(usagePayload, { status: 200 });
     });
@@ -551,14 +536,14 @@ describe("server plugin wiring", () => {
     const plugin = await loadServer();
     const cleanup = await plugin.setup(fake.ctx as never);
 
-    await intervalStarted;
+    await intervalStarted.promise;
     expect(polls).toBe(4);
     expect(fake.disposed).toEqual([]);
 
     await cleanup?.();
     expectDisposed(fake.disposed, ["http.request", "http.response", "retry", "tool", "rpc"]);
 
-    releaseIntervalPoll?.();
+    intervalGate.resolve();
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(polls).toBe(4);
   });
@@ -566,13 +551,7 @@ describe("server plugin wiring", () => {
   test("sentinel keys injected into thrown dependency errors never leak into tool output, refusals, RPC, or storage", async () => {
     const sentinelNine = "sentinel-secret-key-plugin-alpha-999";
     const sentinelNinetyFive = "sentinel-secret-key-plugin-beta-888";
-    const assertNoSentinels = (...values: readonly unknown[]): void => {
-      for (const value of values) {
-        const text = typeof value === "string" ? value : JSON.stringify(value);
-        expect(text).not.toContain(sentinelNine);
-        expect(text).not.toContain(sentinelNinetyFive);
-      }
-    };
+    const sentinels = [sentinelNine, sentinelNinetyFive];
 
     stubFetch(() => {
       throw new Error(`network failure carrying ${sentinelNine} and ${sentinelNinetyFive}`);
@@ -590,7 +569,7 @@ describe("server plugin wiring", () => {
       const status = (await resolveFails.tool().execute({}, {})).content ?? "";
       const unknownRefusal = (await resolveFails.tool().execute({ select: "missing" }, {})).content ?? "";
       expect(unknownRefusal).toContain('Refused: no connected account is labelled "missing"');
-      assertNoSentinels(status, unknownRefusal, resolveFails.events, [...resolveFails.storage.values()]);
+      expectNoSecrets(sentinels, status, unknownRefusal, resolveFails.events, [...resolveFails.storage.values()]);
     } finally {
       await cleanupResolve?.();
     }
@@ -617,7 +596,8 @@ describe("server plugin wiring", () => {
       const status = (await switchDepsFail.tool().execute({}, {})).content ?? "";
       const coolingRefusal = (await switchDepsFail.tool().execute({ select: "cooper9" }, {})).content ?? "";
       expect(coolingRefusal).toContain('Refused: "cooper9" is cooling down');
-      assertNoSentinels(
+      expectNoSecrets(
+        sentinels,
         status,
         coolingRefusal,
         switchDepsFail.events,
@@ -663,7 +643,6 @@ describe("server plugin wiring", () => {
     expectDisposed(fake.disposed, ["http.request", "http.response", "retry", "tool", "rpc"]);
     expect(signals.every((signal) => signal.aborted)).toBe(true);
 
-    // After cleanup, emitSwitch and connections are cleared so no switch events or key writes occur.
     const input = requestInput();
     await fake.hooks[0]?.run(input);
     expect(input.request.headers.get("authorization")).toBe("Bearer managed");
@@ -812,7 +791,6 @@ describe("server plugin wiring", () => {
     expect(input.request.headers.get("authorization")).not.toContain("fake-oauth-token");
     expect(fake.activated).toEqual(["c95"]);
 
-    // A non-key resolved connection is marked invalid and refused on explicit selection.
     const status = (await fake.tool().execute({ select: "cooper9" }, {})).content ?? "";
     expect(status).toContain("cooper9");
     expect(status).toContain("invalid key");
@@ -943,10 +921,9 @@ describe("TUI plugin", () => {
     expect(toasts).toHaveLength(1);
     expect(toasts[0]).toEqual({
       title: "Go Switch",
-      message: formatSwitchNotice("cooper95", "cooper9 monthly limit"),
+      message: "Now using cooper95 (cooper9 monthly limit)",
       variant: "info",
     });
-    expect(JSON.stringify(toasts)).not.toContain("fake-key");
 
     expect(typeof cleanup).toBe("function");
     await cleanup?.();

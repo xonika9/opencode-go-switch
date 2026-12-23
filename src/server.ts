@@ -5,11 +5,12 @@ import {
   DEFAULT_LIMIT_USAGE_BUDGET_MS,
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_USAGE_TIMEOUT_MS,
+  MAX_TIMEOUT_MS,
   VERSION,
 } from "./defaults.js";
 import { Contract } from "./rpc.js";
 import { GO_ACCOUNTS_TOOL_DESCRIPTION } from "./status.js";
-import { createSwitcher, sanitizeLabel } from "./switcher.js";
+import { createSwitcher } from "./switcher.js";
 import type { SwitcherOptions } from "./switcher.js";
 import type { AccountInfo } from "./types.js";
 import { DEFAULT_USAGE_URL, fetchUsage } from "./usage.js";
@@ -28,8 +29,6 @@ export interface Options extends SwitcherOptions {
   readonly providerID: string;
 }
 
-const MAX_TIMER_MS = 2_147_483_647;
-
 function numberOption(value: unknown, fallback: number, min: number, max: number): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max) return fallback;
   return Math.floor(value);
@@ -43,9 +42,9 @@ function stringOption(value: unknown, fallback: string): string {
 export function readOptions(raw?: Readonly<Record<string, unknown>> | null): Options {
   const input = raw !== null && raw !== undefined && typeof raw === "object" ? raw : {};
   return {
-    pollIntervalMs: numberOption(input.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS, 0, MAX_TIMER_MS),
-    usageTimeoutMs: numberOption(input.usageTimeoutMs, DEFAULT_USAGE_TIMEOUT_MS, 1, MAX_TIMER_MS),
-    fallbackCooldownMs: numberOption(input.fallbackCooldownMs, DEFAULT_FALLBACK_COOLDOWN_MS, 1, MAX_TIMER_MS),
+    pollIntervalMs: numberOption(input.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS, 0, MAX_TIMEOUT_MS),
+    usageTimeoutMs: numberOption(input.usageTimeoutMs, DEFAULT_USAGE_TIMEOUT_MS, 1, MAX_TIMEOUT_MS),
+    fallbackCooldownMs: numberOption(input.fallbackCooldownMs, DEFAULT_FALLBACK_COOLDOWN_MS, 1, MAX_TIMEOUT_MS),
     limitUsageBudgetMs: DEFAULT_LIMIT_USAGE_BUDGET_MS,
     usageUrl: stringOption(input.usageUrl, DEFAULT_USAGE_URL),
     integrationID: stringOption(input.integrationID, "opencode-go"),
@@ -78,10 +77,9 @@ export default Plugin.define({
         for (const connection of result.data.connections) {
           if (connection.type !== "credential" || connection.method !== "key") continue;
           next.set(connection.id, connection);
-          const label = typeof connection.label === "string" ? sanitizeLabel(connection.label) : "";
           infos.push({
             id: connection.id,
-            label: label === "" ? connection.id : label,
+            label: typeof connection.label === "string" ? connection.label : "",
             disabled: connection.status != null,
           });
         }

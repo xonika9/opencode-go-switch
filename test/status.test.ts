@@ -10,14 +10,8 @@ import {
 } from "../src/status.js";
 import type { LastSwitch, StatusInput } from "../src/status.js";
 import { createAccount } from "../src/types.js";
-import type { Account, Usage } from "../src/types.js";
-import { DAY, HOUR, MINUTE, T0, usage, win } from "./support.js";
-
-function account(id: string, label: string, value: Usage | null = null): Account {
-  const created = createAccount({ id, label, disabled: false });
-  created.usage = value;
-  return created;
-}
+import type { Account } from "../src/types.js";
+import { account, DAY, HOUR, MINUTE, T0, usage, win } from "./support.js";
 
 function render(
   accounts: readonly Account[],
@@ -95,11 +89,21 @@ describe("percentage formatting", () => {
         monthly: win(42),
       }),
     );
+    const third = account(
+      "c",
+      "gamma",
+      usage({
+        rolling: win(98.96),
+        weekly: win(99.94),
+        monthly: win(12.6),
+      }),
+    );
 
-    const text = render([first, second]);
+    const text = render([first, second, third]);
 
     expect(text).toContain("5h 99% · weekly 99.0% · monthly 99.4%");
     expect(text).toContain("5h 99.9% · weekly 100% · monthly 42%");
+    expect(text).toContain("5h 99.0% · weekly 99.9% · monthly 13%");
     expect(text).toContain("alpha (current) - eligible");
   });
 });
@@ -313,15 +317,5 @@ describe("formatStatus currentReason and percent formatting", () => {
       statusInput({ accounts: [eligible], currentID: "non-existent", reason: "restored from storage" }),
     );
     expect(missingCurrent).toContain("current: none");
-  });
-
-  test("percent formatting shows one decimal only in the [99.0, 100) range", () => {
-    const boundary = account(
-      "a",
-      "alpha",
-      usage({ rolling: win(98.96), weekly: win(99.94), monthly: win(99.96) }),
-    );
-    const text = formatStatus(statusInput({ accounts: [boundary], currentID: "a" }));
-    expect(text).toContain("5h 99.0% · weekly 99.9% · monthly 99.9%");
   });
 });

@@ -12,6 +12,7 @@ const PACKAGE_JSON_PATH = resolve(ROOT_DIR, "package.json");
 const SHARED_MODULES = new Set([
   "defaults",
   "types",
+  "sanitize",
   "select",
   "usage",
   "status",
@@ -63,7 +64,6 @@ function stringLiteralText(node: ts.Node | undefined): string | null {
   return null;
 }
 
-/** Collects static imports/exports, dynamic `import()`, `require()`, and `import("...")` type nodes. */
 function extractModuleSpecifiers(filePath: string): string[] {
   const source = readFileSync(filePath, "utf8");
   const scriptKind = filePath.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.JS;
@@ -152,72 +152,59 @@ describe("module classification", () => {
   });
 });
 
-describe("host-package isolation", () => {
-  test("shared modules import only node:* builtins and relative shared modules", () => {
-    const violations: string[] = [];
-
-    for (const { label, dir, ext } of moduleDirectoriesToAudit()) {
-      for (const file of listModuleFiles(dir, ext)) {
-        const name = moduleNameFromFile(file);
-        if (!SHARED_MODULES.has(name)) continue;
-
-        for (const specifier of extractModuleSpecifiers(resolve(dir, file))) {
-          if (specifier.startsWith("node:")) continue;
-          const rel = relativeModuleName(specifier);
-          if (rel !== null && SHARED_MODULES.has(rel)) continue;
+function collectViolations(
+  modules: ReadonlySet<string>,
+  isViolation: (specifier: string, relativeModule: string | null) => boolean,
+): string[] {
+  const violations: string[] = [];
+  for (const { label, dir, ext } of moduleDirectoriesToAudit()) {
+    for (const file of listModuleFiles(dir, ext)) {
+      if (!modules.has(moduleNameFromFile(file))) continue;
+      for (const specifier of extractModuleSpecifiers(resolve(dir, file))) {
+        if (isViolation(specifier, relativeModuleName(specifier))) {
           violations.push(`${label}/${file} -> ${specifier}`);
         }
       }
     }
+  }
+  return violations;
+}
 
+describe("host-package isolation", () => {
+  test("shared modules import only node:* builtins and relative shared modules", () => {
+    const violations = collectViolations(
+      SHARED_MODULES,
+      (specifier, rel) => !specifier.startsWith("node:") && (rel === null || !SHARED_MODULES.has(rel)),
+    );
     expect(violations).toEqual([]);
   });
 
   test("OpenCode modules never import Pi packages or Pi modules", () => {
-    const violations: string[] = [];
-
-    for (const { label, dir, ext } of moduleDirectoriesToAudit()) {
-      for (const file of listModuleFiles(dir, ext)) {
-        const name = moduleNameFromFile(file);
-        if (!OPENCODE_MODULES.has(name)) continue;
-
-        for (const specifier of extractModuleSpecifiers(resolve(dir, file))) {
-          const rel = relativeModuleName(specifier);
-          if (matchesPackage(specifier, PI_PACKAGES) || (rel !== null && PI_MODULES.has(rel))) {
-            violations.push(`${label}/${file} -> ${specifier}`);
-          }
-        }
-      }
-    }
-
+    const violations = collectViolations(
+      OPENCODE_MODULES,
+      (specifier, rel) => matchesPackage(specifier, PI_PACKAGES) || (rel !== null && PI_MODULES.has(rel)),
+    );
     expect(violations).toEqual([]);
   });
 
   test("Pi modules never import OpenCode packages or OpenCode modules", () => {
-    const violations: string[] = [];
-
-    for (const { label, dir, ext } of moduleDirectoriesToAudit()) {
-      for (const file of listModuleFiles(dir, ext)) {
-        const name = moduleNameFromFile(file);
-        if (!PI_MODULES.has(name)) continue;
-
-        for (const specifier of extractModuleSpecifiers(resolve(dir, file))) {
-          const rel = relativeModuleName(specifier);
-          if (matchesPackage(specifier, OPENCODE_PACKAGES) || (rel !== null && OPENCODE_MODULES.has(rel))) {
-            violations.push(`${label}/${file} -> ${specifier}`);
-          }
-        }
-      }
-    }
-
+    const violations = collectViolations(
+      PI_MODULES,
+      (specifier, rel) => matchesPackage(specifier, OPENCODE_PACKAGES) || (rel !== null && OPENCODE_MODULES.has(rel)),
+    );
     expect(violations).toEqual([]);
   });
 });
 
 describe("package metadata and build artifacts", () => {
-  test("VERSION in src/defaults.ts matches package.json#version", () => {
+  test("VERSION in src/defaults.ts and built dist/defaults.js matches package.json#version", async () => {
     const pkg = readPackageJson();
     expect(VERSION).toBe(pkg.version);
+    const distDefaults = resolve(DIST_DIR, "defaults.js");
+    if (existsSync(distDefaults)) {
+      const built = (await import(distDefaults)) as { VERSION: string };
+      expect(built.VERSION).toBe(pkg.version);
+    }
   });
 
   test("host peer dependencies are marked optional in peerDependenciesMeta", () => {

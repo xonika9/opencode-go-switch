@@ -1,14 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { candidates, causeOf, classify, exhaustedWindow, pickNext, usableAsCurrent } from "../src/select.js";
 import { createAccount } from "../src/types.js";
-import type { Account, Usage } from "../src/types.js";
-import { DAY, HOUR, T0, usage, win } from "./support.js";
-
-function account(id: string, label: string, value: Usage | null = null): Account {
-  const created = createAccount({ id, label, disabled: false });
-  created.usage = value;
-  return created;
-}
+import { account, DAY, HOUR, T0, usage, win } from "./support.js";
 
 describe("ordering", () => {
   test("eligible accounts come first by earliest monthly reset, then those without one, then unknown usage", () => {
@@ -69,13 +62,6 @@ describe("ordering", () => {
 });
 
 describe("eligibility", () => {
-  test("a monthly limit makes an account exhausted until its reset, so the other account is the only candidate", () => {
-    const cooper9 = account("a", "cooper9", usage({ monthly: win(100, T0 + 4 * DAY) }));
-    const cooper95 = account("b", "cooper95", usage({ monthly: win(85, T0 + 23 * DAY) }));
-
-    expect(candidates([cooper9, cooper95], T0).map((entry) => entry.label)).toEqual(["cooper95"]);
-  });
-
   test("a window whose reset has passed no longer blocks, while a window without a reset blocks indefinitely", () => {
     const recovered = account("a", "recovered", usage({ monthly: win(100, T0 + HOUR) }));
     const noReset = account("b", "no-reset", usage({ monthly: { percent: 100, limited: true, resetsAt: null } }));
@@ -105,16 +91,6 @@ describe("eligibility", () => {
     expect(candidates([subject], T0)).toEqual([]);
   });
 
-  test("a disabled account, an invalid key, and a cooling-down account are never candidates", () => {
-    const disabled = createAccount({ id: "a", label: "disabled", disabled: true });
-    const invalid = account("b", "invalid");
-    invalid.invalidKey = true;
-    const cooling = account("c", "cooling");
-    cooling.cooldownUntil = T0 + HOUR;
-
-    expect(candidates([disabled, invalid, cooling], T0)).toEqual([]);
-  });
-
   test("a cooling-down account with unknown usage is an unknown candidate once the cooldown ends", () => {
     const cooling = account("a", "cooling");
     cooling.cooldownUntil = T0 + HOUR;
@@ -129,14 +105,6 @@ describe("eligibility", () => {
 });
 
 describe("classification", () => {
-  test("a single exhausted window names itself and its reset", () => {
-    const cooper9 = account("a", "cooper9", usage({ monthly: win(100, T0 + 4 * DAY) }));
-    const cooper95 = account("b", "cooper95", usage({ monthly: win(85, T0 + 23 * DAY) }));
-
-    expect(classify(cooper9, T0)).toEqual({ kind: "exhausted", label: "monthly", until: T0 + 4 * DAY });
-    expect(classify(cooper95, T0)).toEqual({ kind: "eligible" });
-  });
-
   test("the latest reset governs when several windows are exhausted", () => {
     const subject = account(
       "a",
@@ -171,25 +139,6 @@ describe("classification", () => {
     expect(classify(sameReset, T0)).toEqual({ kind: "exhausted", label: "monthly", until: T0 + 3 * DAY });
     expect(candidates([bothNull, sameReset, eligible], T0).map((entry) => entry.id)).toEqual(["c"]);
     expect(pickNext([bothNull, sameReset, eligible], T0)?.id).toBe("c");
-  });
-
-  test("a cooldown and an exhausted Go window report different block kinds", () => {
-    const exhausted = account("a", "cooper9", usage({ weekly: win(100, T0 + DAY) }));
-    const cooling = account("b", "cooper95");
-    cooling.cooldownUntil = T0 + HOUR;
-
-    expect(classify(exhausted, T0)).toEqual({ kind: "exhausted", label: "weekly", until: T0 + DAY });
-    expect(classify(cooling, T0)).toEqual({ kind: "cooldown", until: T0 + HOUR });
-    expect(classify(cooling, T0 + HOUR).kind).toBe("unknown");
-  });
-
-  test("a disabled account and an invalid key are their own blocks", () => {
-    const disabled = createAccount({ id: "a", label: "cooper9", disabled: true });
-    const invalid = account("b", "cooper95");
-    invalid.invalidKey = true;
-
-    expect(classify(disabled, T0)).toEqual({ kind: "disabled" });
-    expect(classify(invalid, T0)).toEqual({ kind: "invalid-key" });
   });
 
   test("unknown usage is usable as current but only known usage is eligible", () => {

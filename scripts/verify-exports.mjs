@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -35,18 +35,9 @@ if (missing.length > 0) {
   throw new Error(`Missing packaged files:\n${missing.join("\n")}`);
 }
 
-const dtsFiles = [];
-function collectDts(dir) {
-  for (const entry of readdirSync(dir)) {
-    const full = join(dir, entry);
-    if (statSync(full).isDirectory()) {
-      collectDts(full);
-    } else if (entry.endsWith(".d.ts")) {
-      dtsFiles.push(full);
-    }
-  }
-}
-collectDts(join(root, "dist"));
+const dtsFiles = readdirSync(join(root, "dist"), { recursive: true })
+  .filter((entry) => typeof entry === "string" && entry.endsWith(".d.ts"))
+  .map((entry) => join(root, "dist", entry));
 
 if (dtsFiles.length === 0) {
   throw new Error("No .d.ts files found in dist/");

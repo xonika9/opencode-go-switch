@@ -14,7 +14,7 @@ import {
 } from "./defaults.js";
 import { createSwitchingFetch } from "./fetch.js";
 import { createPiAccounts, PROVIDER_ID, withNamedLogin } from "./pi-accounts.js";
-import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION } from "./status.js";
+import { formatSwitchNotice, GO_ACCOUNTS_TOOL_DESCRIPTION, isRefusal } from "./status.js";
 import { createSwitcher } from "./switcher.js";
 import type { Switcher } from "./switcher.js";
 import { DEFAULT_USAGE_URL, fetchUsage } from "./usage.js";
@@ -68,7 +68,6 @@ async function saveCurrent(accountID: string): Promise<void> {
   }
 }
 
-/** Pi's own provider with the switching transport underneath; catalog, protocols, and auth stay Pi's. */
 function wrapProvider(original: Provider, owner: Owner): OwnedProvider {
   const defaultFetch = createSwitchingFetch(owner.switcher, PROVIDER_ID, send);
   const transport = <T extends { fetch?: typeof globalThis.fetch } | undefined>(options: T): T => {
@@ -131,31 +130,29 @@ function createOwner(registry: ExtensionContext["modelRegistry"], original: Prov
         try {
           ui.notify(message, "info");
         } catch {
-          // One session's UI failure must not prevent notifying other active sessions.
+          continue;
         }
       }
     },
   });
 
+  const ignoreFailure = async (work: () => Promise<void> | void): Promise<void> => {
+    try {
+      await work();
+    } catch {
+      return;
+    }
+  };
+
   const close = (): Promise<void> => {
     teardown ??= (async () => {
-      try {
-        await switcher.stop();
-      } catch {
-        // Continue cleanup even if stopping the switcher fails.
-      }
-      try {
-        accounts.dispose();
-      } catch {
-        // Continue cleanup even if slot disposal fails.
-      }
-      try {
+      await ignoreFailure(() => switcher.stop());
+      await ignoreFailure(() => accounts.dispose());
+      await ignoreFailure(() => {
         if (registry.getRegisteredNativeProvider(PROVIDER_ID) === wrapped) {
           registry.unregisterProvider(PROVIDER_ID);
         }
-      } catch {
-        // Ignore provider unregistration errors during shutdown.
-      }
+      });
     })();
     return teardown;
   };
@@ -233,6 +230,16 @@ export default function goSwitch(pi: ExtensionAPI): void {
   let generation = 0;
   let inactiveReason = INACTIVE;
 
+  const applyStart = (result: StartResult): void => {
+    if (result.ok) {
+      session = result.session;
+      inactiveReason = INACTIVE;
+    } else {
+      session = undefined;
+      inactiveReason = result.reason;
+    }
+  };
+
   pi.on("session_start", async (_event, ctx) => {
     const token = ++generation;
     const previous = session;
@@ -246,22 +253,10 @@ export default function goSwitch(pi: ExtensionAPI): void {
         if (started.ok) await started.session.dispose();
         return;
       }
-      if (started.ok) {
-        session = started.session;
-        inactiveReason = INACTIVE;
-      } else {
-        session = undefined;
-        inactiveReason = started.reason;
-      }
+      applyStart(started);
       return;
     }
-    if (next.ok) {
-      session = next.session;
-      inactiveReason = INACTIVE;
-    } else {
-      session = undefined;
-      inactiveReason = next.reason;
-    }
+    applyStart(next);
     await previous?.dispose();
   });
 
@@ -294,7 +289,7 @@ export default function goSwitch(pi: ExtensionAPI): void {
         return;
       }
       const text = await session.switcher.status(args);
-      ctx.ui.notify(text, text.startsWith("Refused: ") ? "warning" : "info");
+      ctx.ui.notify(text, isRefusal(text) ? "warning" : "info");
     },
   });
 
