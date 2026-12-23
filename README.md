@@ -34,7 +34,7 @@ The plugin only reacts to the provider response for the `opencode-go` provider (
 | `429` or `402` | A fresh read confirms an exhausted window | Marks the account exhausted, switches, and retries with the next account. |
 | `429` or `402` | Fresh usage returns `401` | Marks the key invalid, switches, and retries. |
 | `429` or `402` | Usage cannot be read (timeout, network error, other HTTP error, odd shape), or a window is still flagged as limited after its reset time | Sets the account aside until `Retry-After` (measured once the usage check finishes), or `fallbackCooldownMs` when the header is missing, unparsable, zero, or in the past, switches, and retries. A later successful usage read does not end that cooldown early. |
-| `401` | Either | Marks the key invalid, switches, and retries. |
+| `401` | Either | Marks the key that was sent invalid, switches, and retries. |
 | `403` | Either | Returns the response unchanged: no switch, no state change. |
 | Any other status | Either | Returns the response unchanged. |
 
@@ -120,7 +120,7 @@ All options are optional. Missing, wrong-type, or out-of-range values fall back 
 | Option | Default | Effect |
 | --- | --- | --- |
 | `pollIntervalMs` | `300000` (5 minutes) | How often every account's usage is refreshed in the background. Usage is also read at startup and after a limit. Set `0` to stop background polling; usage is then read on demand. |
-| `usageTimeoutMs` | `5000` | Timeout for one usage request. A timeout counts as unknown usage, not as an exhausted account. It also caps how long the first request after startup waits for the startup usage read. |
+| `usageTimeoutMs` | `5000` | Timeout for one usage request. A timeout counts as unknown usage, not as an exhausted account. It also caps each wait on the host for the account list, the stored choice, or a key, and how long the first request after startup waits for the startup usage read. |
 | `fallbackCooldownMs` | `900000` (15 minutes) | How long an account is set aside after a limit when neither usage data nor `Retry-After` says when it recovers. |
 | `usageUrl` | `https://opencode.ai/zen/go/v1/usage` | Usage endpoint. Change it only if the endpoint moves. Must be a valid `https` URL; any other non-empty string fails closed and leaves usage unknown instead of falling back to the default. |
 | `integrationID` | `opencode-go` | Integration whose key credentials are the accounts. |
@@ -145,7 +145,7 @@ last switch: <from> → <to>, <cause>, <timestamp> (<ago>)
   monthly resets <date> (<relative time>)
 ```
 
-The line order is fixed: version, account count, current account with the reason it is current (or, when a later poll found it blocked, its blocking state), the last switch (`last switch: none` until the first one), then one block per account; the current account carries `(current)` after its label. Each account block shows its state, the 5h, weekly, and monthly percentages, and the monthly reset (`monthly reset unknown` when the endpoint gave no usable time). States are `eligible`, `usage unknown`, `exhausted: <window> until <time>`, `cooling down until <time>`, `invalid key`, and `disabled`. Percentages get one decimal only when a window is nearly full and a whole number would hide it.
+The line order is fixed: version, account count, current account with the reason it is current (or, when a later poll found it blocked, its blocking state), the last switch (`last switch: none` until the first one), then one block per account; the current account carries `(current)` after its label. Each account block shows its state, the 5h, weekly, and monthly percentages, and the monthly reset (`monthly reset unknown` when the endpoint gave no usable time). States are `eligible`, `usage unknown`, `exhausted: <window> until <time>`, `cooling down until <time>`, `invalid key`, and `disabled`. Percentages get one decimal only when a window is nearly full and a whole number would hide it. A window the endpoint marks as rate-limited below 100% is followed by `(limited)`.
 
 To choose an account yourself:
 
@@ -202,9 +202,9 @@ Slots are synced at startup, on background polls, and on `/go-accounts` (or `go_
 
 ## Usage data
 
-The plugin reads `GET https://opencode.ai/zen/go/v1/usage` with the account key as a bearer token. When a credential's metadata names a `server`, the request goes to that server's origin at `/zen/go/v1/usage`; an `orgID` in the metadata is sent as `x-opencode-org-id`. A URL that is not `https`, or a `usageUrl` or `server` value that does not parse as a URL, means no request is sent and usage stays unknown. Redirects are not followed.
+The plugin reads `GET https://opencode.ai/zen/go/v1/usage` with the account key as a bearer token. When a credential's metadata names a `server`, the request goes to that server's origin at `/zen/go/v1/usage`; an `orgID` in the metadata is sent as `x-opencode-org-id`, on usage and model requests alike, unless it is blank or not a valid header value. A URL that is not `https`, or a `usageUrl` or `server` value that does not parse as a URL, means no request is sent and usage stays unknown. Redirects are not followed.
 
-The response must contain `rolling`, `weekly`, and `monthly`, each with a status, a non-negative percentage, and an optional reset time as an ISO string or epoch milliseconds. A window is exhausted when the endpoint marks it rate-limited or when its percentage reaches 100. Extra fields are ignored; any shape the plugin does not understand becomes unknown usage, never a guess.
+The response must contain a `usage` object with `rolling`, `weekly`, and `monthly`, each with a status, a non-negative percentage, and an optional reset time as an ISO string or epoch milliseconds. A window is exhausted when the endpoint marks it rate-limited or when its percentage reaches 100. Extra fields are ignored; any shape the plugin does not understand becomes unknown usage, never a guess.
 
 The endpoint is undocumented and may change. It is an optimization, not a dependency:
 

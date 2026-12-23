@@ -105,6 +105,7 @@ export interface HarnessOptions {
   readonly onActivate?: (accountID: string) => void | Promise<void>;
   readonly onNotify?: (event: Notification) => void | Promise<void>;
   readonly loadAccountsThrows?: boolean;
+  readonly loadCurrent?: () => Promise<string | undefined>;
   readonly loadAccounts?: (fallback: () => readonly AccountInfo[]) => Promise<readonly AccountInfo[]>;
   readonly resolveKey?: (
     accountID: string,
@@ -237,7 +238,7 @@ export function createHarness(input: HarnessOptions): Harness {
       if (error !== null) throw new Error(error);
       activated.push(accountID);
     },
-    loadCurrent: async () => stored,
+    loadCurrent: input.loadCurrent ?? (async () => stored),
     saveCurrent: async (accountID) => {
       await input.onSaveCurrent?.(accountID);
       const error = failure(input.saveCurrentThrows, "storage write exploded");

@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -318,6 +319,38 @@ describe("requests", () => {
 
     expect(sent.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${KEY_TWO}`]);
     expect(await readdir(agentDir)).toEqual(["opencode-go-switch.json"]);
+  });
+
+  test("a save overtaken by a newer one does not replace the newer choice", async () => {
+    fakeGo(new Set());
+    const slow = await startedWith(BOTH);
+    const fast = await startedWith(BOTH);
+    const real = { ...fsPromises };
+    const gate = Promise.withResolvers<void>();
+    const written = Promise.withResolvers<void>();
+    let first = true;
+    await mock.module("node:fs/promises", () => ({
+      ...real,
+      writeFile: async (...args: Parameters<typeof writeFile>) => {
+        await real.writeFile(...args);
+        if (!first) return;
+        first = false;
+        written.resolve();
+        await gate.promise;
+      },
+    }));
+    try {
+      const overtaken = slow.command("one");
+      await written.promise;
+      await fast.command("two");
+      gate.resolve();
+      await overtaken;
+    } finally {
+      await mock.module("node:fs/promises", () => real);
+    }
+
+    expect(await readdir(agentDir)).toEqual(["opencode-go-switch.json"]);
+    expect(JSON.parse(await readFile(join(agentDir, "opencode-go-switch.json"), "utf8"))).toEqual({ current: SECOND });
   });
 
   test("aborting a request during a stalled limit usage read aborts promptly without switching accounts", async () => {
@@ -932,6 +965,65 @@ describe("provider registration", () => {
     await extension.stop();
     expect(registry.getProvider(GO)).toBe(before);
     expect(registry.getProvider(SECOND)).toBeUndefined();
+  });
+
+  test("a session started while the previous one is shutting down becomes active", async () => {
+    fakeGo(new Set());
+    const { registry } = await createRuntime(BOTH);
+    const before = registry.getProvider(GO);
+    const extension = loadExtension(registry);
+    await extension.start();
+
+    const stopping = extension.stop();
+    const starting = extension.start();
+    await Promise.all([stopping, starting]);
+    expect(await extension.command()).toContain("OpenCode Go accounts (2 connected)");
+
+    await extension.stop();
+    expect(registry.getProvider(GO)).toBe(before);
+  });
+
+  test("a session stopped before its delayed start finishes stays inactive", async () => {
+    fakeGo(new Set());
+    const { registry } = await createRuntime(BOTH);
+    const before = registry.getProvider(GO);
+    const extension = loadExtension(registry);
+    await extension.start();
+
+    await Promise.all([extension.stop(), extension.start(), extension.stop()]);
+
+    expect(await extension.command()).toBe("Go Switch is not active in this session.");
+    expect(registry.getProvider(GO)).toBe(before);
+  });
+
+  test("shutting down restores Pi's provider while an account lookup never answers", async () => {
+    fakeGo(new Set());
+    const { registry } = await createRuntime(BOTH);
+    const before = registry.getProvider(GO);
+    registry.getProviderAuth = () => new Promise(() => undefined);
+    const extension = loadExtension(registry);
+    await extension.start();
+
+    await extension.stop();
+
+    expect(registry.getProvider(GO)).toBe(before);
+    expect(registry.getProvider(SECOND)).toBeUndefined();
+  }, 1_000);
+
+  test.each([GO, "opencode-go-3"])("shutting down keeps a provider another extension registered later for %s", async (id) => {
+    fakeGo(new Set());
+    const { registry } = await createRuntime(BOTH);
+    const extension = loadExtension(registry);
+    await extension.start();
+    await extension.command();
+    const owned = registry.getProvider(id);
+    if (owned === undefined) throw new Error(`expected a ${id} provider`);
+    const foreign: Provider = { ...owned, name: "Foreign Provider" };
+    registry.registerProvider(foreign);
+
+    await extension.stop();
+
+    expect(registry.getRegisteredNativeProvider(id)).toBe(foreign);
   });
 
   test("a child session on the same registry shares the parent's account and leaves it in place", async () => {

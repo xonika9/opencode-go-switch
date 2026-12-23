@@ -54,13 +54,23 @@ async function loadCurrent(): Promise<string | undefined> {
   return typeof current === "string" && current !== "" ? current : undefined;
 }
 
-/** Replaces the file in one step, because several Pi processes may write it. */
+let saveGeneration = 0;
+
+/**
+ * Replaces the file in one step, because several Pi processes may write it. A write overtaken by a newer
+ * one is dropped before the rename, so a slow save cannot bring back an older choice.
+ */
 async function saveCurrent(accountID: string): Promise<void> {
+  const generation = ++saveGeneration;
   const target = statePath();
   const temporary = `${target}.${randomUUID()}.tmp`;
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
   try {
     await writeFile(temporary, `${JSON.stringify({ current: accountID })}\n`, { mode: 0o600, flag: "wx" });
+    if (generation !== saveGeneration) {
+      await rm(temporary, { force: true });
+      return;
+    }
     await rename(temporary, target);
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => undefined);

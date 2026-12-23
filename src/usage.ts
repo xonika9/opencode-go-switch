@@ -1,4 +1,5 @@
 import { DEFAULT_USAGE_TIMEOUT_MS, MAX_TIMEOUT_MS } from "./defaults.js";
+import { normalizeOrgID } from "./sanitize.js";
 import type { Usage, UsageWindow } from "./types.js";
 
 const USAGE_PATH = "/zen/go/v1/usage";
@@ -6,9 +7,6 @@ const USAGE_PATH = "/zen/go/v1/usage";
 export const DEFAULT_USAGE_URL = `https://opencode.ai${USAGE_PATH}`;
 export const MAX_USAGE_BYTES = 64 * 1024;
 export const ORG_HEADER = "x-opencode-org-id";
-
-const RAW_ORG_CONTROL_CHARS = /[\x00-\x08\x0a-\x1f\x7f]/;
-const ORG_CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
 /** Maximum timestamp `Date#toISOString()` accepts without throwing `RangeError`. */
 const MAX_DATE_MS = 8_640_000_000_000_000;
@@ -229,13 +227,8 @@ function requestHeaders(credential: UsageCredential): Record<string, string> {
     authorization: `Bearer ${credential.key}`,
     accept: "application/json",
   };
-  const orgID = credential.metadata?.orgID;
-  if (typeof orgID === "string" && !RAW_ORG_CONTROL_CHARS.test(orgID)) {
-    const trimmed = orgID.trim();
-    if (trimmed !== "" && !ORG_CONTROL_CHARS.test(trimmed)) {
-      headers[ORG_HEADER] = trimmed;
-    }
-  }
+  const orgID = normalizeOrgID(credential.metadata?.orgID);
+  if (orgID !== undefined) headers[ORG_HEADER] = orgID;
   return headers;
 }
 

@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { normalizeKey, sanitizeLabel } from "./sanitize.js";
+import { normalizeKey, normalizeOrgID, sanitizeLabel } from "./sanitize.js";
 import {
   anyWindowLimited,
   causeOf,
@@ -70,10 +70,11 @@ export interface RetryInput {
 }
 
 interface RequestState {
-  accountID: string;
-  digest: Buffer;
-  tried: Set<string>;
-  retryTemplate: Request | undefined;
+  /** The account whose key the request carries; null when the key belongs to no known account. */
+  readonly accountID: string | null;
+  readonly digest: Buffer | undefined;
+  readonly tried: ReadonlySet<string>;
+  readonly retryTemplate: Request | undefined;
 }
 
 type IntervalHandle = ReturnType<typeof setInterval> & { unref?: () => void };
@@ -112,12 +113,13 @@ function accountLabel(info: AccountInfo): string {
   return label === "" ? sanitizeLabel(info.id) || info.id : label;
 }
 
-function validOrgID(credential: UsageCredential): string | null {
-  const raw = credential.metadata?.orgID;
-  if (typeof raw !== "string") return null;
-  if (/[\r\n\0]|[^\x00-\xff]/.test(raw)) return null;
-  const trimmed = raw.trim();
-  return trimmed === "" ? null : trimmed;
+function requestKey(headers: Headers): string | undefined {
+  for (const name of KEY_HEADERS) {
+    const key = headers.get(name);
+    if (key !== null) return normalizeKey(key);
+  }
+  const bearer = /^Bearer\s+(.+)$/i.exec(headers.get("authorization") ?? "")?.[1];
+  return bearer === undefined ? undefined : normalizeKey(bearer);
 }
 
 function withKey(request: Request, credential: UsageCredential, redirect?: RequestRedirect): Request {
@@ -127,8 +129,8 @@ function withKey(request: Request, credential: UsageCredential, redirect?: Reque
   if (used.length === 0 || headers.has("authorization")) {
     headers.set("authorization", `Bearer ${credential.key}`);
   }
-  const orgID = validOrgID(credential);
-  if (orgID !== null) headers.set(ORG_HEADER, orgID);
+  const orgID = normalizeOrgID(credential.metadata?.orgID);
+  if (orgID !== undefined) headers.set(ORG_HEADER, orgID);
   else headers.delete(ORG_HEADER);
   const init: RequestInit = redirect === undefined ? { headers } : { headers, redirect };
   return new Request(request, init);
@@ -172,6 +174,7 @@ export function createSwitcher(deps: SwitcherDeps) {
   let currentReason = "not chosen yet";
   let lastSwitch: LastSwitch | null = null;
   let ready: Promise<void> | null = null;
+  let booted = false;
   let startupPoll: Promise<void> | null = null;
   let startupWait: Promise<void> | null = null;
   let startupWaitDone = false;
@@ -188,12 +191,13 @@ export function createSwitcher(deps: SwitcherDeps) {
   interface LimitUsageEntry {
     readonly promise: Promise<UsageResult>;
     readonly controller: AbortController;
-    readonly dispose: () => void;
     waiters: number;
   }
   const limitUsageReads = new Map<string, LimitUsageEntry>();
   const requests = new WeakMap<Request, RequestState>();
   const revisions = new WeakMap<Account, number>();
+  /** The revision at which each account's key was last marked invalid. */
+  const invalidations = new WeakMap<Account, number>();
   const digestSecret = randomBytes(32);
   const keyDigests = new Map<string, Buffer | "missing">();
 
@@ -226,13 +230,19 @@ export function createSwitcher(deps: SwitcherDeps) {
     account.invalidKey = false;
     account.cooldownUntil = null;
     bumpRevision(account);
-    const prefix = `${account.id}:`;
+    for (const entry of detachLimitReads(account.id)) entry.controller.abort();
+  }
+
+  /** Later limits on the account start a read of their own instead of joining one already in flight. */
+  function detachLimitReads(accountID: string): LimitUsageEntry[] {
+    const prefix = `${accountID}:`;
+    const detached: LimitUsageEntry[] = [];
     for (const [key, entry] of limitUsageReads) {
-      if (key.startsWith(prefix)) {
-        limitUsageReads.delete(key);
-        entry.controller.abort();
-      }
+      if (!key.startsWith(prefix)) continue;
+      limitUsageReads.delete(key);
+      detached.push(entry);
     }
+    return detached;
   }
 
   function syncKeyDigest(account: Account, digest: Buffer): boolean {
@@ -276,39 +286,38 @@ export function createSwitcher(deps: SwitcherDeps) {
     if (active !== undefined) currentLabel = active.label;
   }
 
-  function syncAccountsBounded(): Promise<boolean> {
-    return withDeadline(
+  function syncAccountsBounded(signal?: AbortSignal): Promise<boolean> {
+    return withHostDeadline(
       syncAccounts().then(
         () => true,
         () => false,
       ),
-      deps.options.usageTimeoutMs,
       () => false,
-      lifecycle.signal,
+      signal,
     );
   }
 
-  function resolveKeyBounded(accountID: string): Promise<KeyOutcome> {
-    return withDeadline<KeyOutcome>(
-      deps.resolveKey(accountID).then(
-        (credential): KeyOutcome => ({ ok: true, credential }),
-        (): KeyOutcome => ({ ok: false }),
-      ),
-      deps.options.usageTimeoutMs,
-      (): KeyOutcome => ({ ok: false }),
-      lifecycle.signal,
-    );
+  function resolveKeyBounded(accountID: string, signal?: AbortSignal): Promise<KeyOutcome> {
+    const resolve = async (): Promise<KeyOutcome> => {
+      try {
+        return { ok: true, credential: await deps.resolveKey(accountID) };
+      } catch {
+        return { ok: false };
+      }
+    };
+    return withHostDeadline<KeyOutcome>(resolve(), () => ({ ok: false }), signal);
   }
 
   async function detectKeyRotations(
     targets: readonly Account[] = accounts.filter((account) => !account.disabled),
+    signal?: AbortSignal,
   ): Promise<boolean> {
     if (stopped) return false;
     let rotated = false;
     await Promise.all(
       targets.map(async (account) => {
         if (stopped) return;
-        const resolved = await resolveKeyBounded(account.id);
+        const resolved = await resolveKeyBounded(account.id, signal);
         if (stopped || !resolved.ok) return;
         const normalized = normalizeCredential(resolved.credential);
         if (normalized === undefined) {
@@ -420,16 +429,13 @@ export function createSwitcher(deps: SwitcherDeps) {
 
   async function boot(): Promise<boolean> {
     if (stopped) return true;
-    try {
-      await syncAccounts();
-    } catch {
-      return false;
-    }
+    const synced = await syncAccountsBounded();
     if (stopped) return true;
+    if (!synced) return false;
     startupPoll = refresh({ skipSync: true });
     startupWait = null;
     startupWaitDone = false;
-    const stored = await deps.loadCurrent().catch(() => undefined);
+    const stored = await withHostDeadline(deps.loadCurrent(), () => undefined);
     if (stopped) return true;
     const restored = stored === undefined || current !== null ? undefined : find(stored);
     if (restored !== undefined) {
@@ -467,8 +473,18 @@ export function createSwitcher(deps: SwitcherDeps) {
     });
   }
 
-  async function awaitStartupUsage(signal?: AbortSignal): Promise<void> {
-    if (stopped || signal?.aborted || startupWaitDone) return;
+  /** Bounds a call into the host, which may never settle, and gives up early on a cancelled request or on stop. */
+  async function withHostDeadline<T>(promise: Promise<T>, onTimeout: () => T, signal?: AbortSignal): Promise<T> {
+    const linked = linkSignals(lifecycle.signal, signal);
+    try {
+      return await withDeadline(promise, deps.options.usageTimeoutMs, onTimeout, linked.controller.signal);
+    } finally {
+      linked.dispose();
+    }
+  }
+
+  async function awaitStartupUsage(signal: AbortSignal): Promise<void> {
+    if (stopped || signal.aborted || startupWaitDone) return;
     startupWait ??= withDeadline(
       startupPoll ?? refresh(),
       deps.options.usageTimeoutMs,
@@ -477,21 +493,19 @@ export function createSwitcher(deps: SwitcherDeps) {
     ).finally(() => {
       startupWaitDone = true;
     });
-    if (signal === undefined) {
-      await startupWait;
-      return;
-    }
+    await untilAborted(startupWait, signal);
+  }
+
+  /** Waits for shared work without tying a cancelled request to it. */
+  async function untilAborted(work: Promise<void>, signal: AbortSignal): Promise<void> {
     if (signal.aborted) return;
     await new Promise<void>((resolve) => {
-      let settled = false;
       const done = (): void => {
-        if (settled) return;
-        settled = true;
         signal.removeEventListener("abort", done);
         resolve();
       };
       signal.addEventListener("abort", done, { once: true });
-      void startupWait!.then(done, done);
+      void work.then(done, done);
     });
   }
 
@@ -510,7 +524,17 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   function runSideEffect(work: () => Promise<void> | void): Promise<void> {
-    return withDeadline(ignoreFailure(work), deps.options.usageTimeoutMs, () => undefined, lifecycle.signal);
+    return withHostDeadline(ignoreFailure(work), () => undefined);
+  }
+
+  /** A save can outlive its deadline and land after a newer one, so a late write is followed by the current choice. */
+  async function persistCurrent(id: string): Promise<void> {
+    let written = id;
+    for (;;) {
+      await ignoreFailure(() => deps.saveCurrent(written));
+      if (stopped || current === null || current === written) return;
+      written = current;
+    }
   }
 
   async function switchTo(account: Account, reason: string, cause: string): Promise<void> {
@@ -520,7 +544,7 @@ export function createSwitcher(deps: SwitcherDeps) {
     currentLabel = account.label;
     currentReason = reason;
     lastSwitch = { from: previous, to: account.label, cause, at: deps.now() };
-    await runSideEffect(() => deps.saveCurrent(account.id));
+    await runSideEffect(() => persistCurrent(account.id));
     if (stopped) return;
     await runSideEffect(() => deps.activate(account.id));
     if (stopped) return;
@@ -533,17 +557,15 @@ export function createSwitcher(deps: SwitcherDeps) {
     account.invalidKey = true;
     account.usage = null;
     bumpRevision(account);
+    invalidations.set(account, revisionOf(account));
+    detachLimitReads(account.id);
   }
 
-  async function keyFor(id: string): Promise<UsageCredential | undefined> {
-    let credential: UsageCredential | undefined;
-    try {
-      credential = await deps.resolveKey(id);
-    } catch {
-      return undefined;
-    }
+  async function keyFor(id: string, signal?: AbortSignal): Promise<UsageCredential | undefined> {
+    const resolved = await resolveKeyBounded(id, signal);
+    if (!resolved.ok) return undefined;
     const account = find(id);
-    const normalized = normalizeCredential(credential);
+    const normalized = normalizeCredential(resolved.credential);
     if (normalized === undefined) {
       if (account !== undefined) keyDigests.set(account.id, "missing");
       markInvalid(id);
@@ -558,12 +580,13 @@ export function createSwitcher(deps: SwitcherDeps) {
     readonly credential: UsageCredential;
   }
 
-  async function pickWithKey(tried: Set<string>): Promise<ResolvedChoice | undefined> {
+  async function pickWithKey(tried: Set<string>, signal: AbortSignal): Promise<ResolvedChoice | undefined> {
     for (;;) {
+      if (stopped || signal.aborted) return undefined;
       const candidate = pickNext(accounts, deps.now(), tried);
       if (candidate === undefined) return undefined;
       tried.add(candidate.id);
-      const credential = await keyFor(candidate.id);
+      const credential = await keyFor(candidate.id, signal);
       if (credential !== undefined) return { account: candidate, credential };
     }
   }
@@ -589,7 +612,6 @@ export function createSwitcher(deps: SwitcherDeps) {
       }
       const created: LimitUsageEntry = {
         controller: readLink.controller,
-        dispose: readLink.dispose,
         waiters: 0,
         promise: raw
           .catch((): UsageResult => ({ type: "unavailable" }))
@@ -650,7 +672,7 @@ export function createSwitcher(deps: SwitcherDeps) {
     if (stopped || signal?.aborted) return { kind: "stands" };
     const account = find(id);
     if (account === undefined) return { kind: "switch", cause: "limit" };
-    const credential = await keyFor(account.id);
+    const credential = await keyFor(account.id, signal);
     if (stopped || signal?.aborted) return { kind: "stands" };
     if (credential === undefined) {
       if (account.invalidKey) return { kind: "switch", cause: causeOf(account, { kind: "invalid-key" }) };
@@ -662,6 +684,7 @@ export function createSwitcher(deps: SwitcherDeps) {
       if (requestDigest !== undefined && !sameDigest(digest, requestDigest)) {
         return { kind: "switch", cause: "limit" };
       }
+      const invalidation = invalidations.get(account);
       const result: UsageResult = reads.endpointTimedOut
         ? { type: "unavailable" }
         : await readUsageBounded(account.id, digest, credential, signal, () => {
@@ -671,6 +694,10 @@ export function createSwitcher(deps: SwitcherDeps) {
       if (!sameDigest(keyDigests.get(account.id), digest)) return { kind: "switch", cause: "limit" };
       const settledAt = deps.now();
       if (result.type === "usage") {
+        // A 401 that arrived during the read is newer evidence about the key than this usage.
+        if (account.invalidKey && invalidations.get(account) !== invalidation) {
+          return { kind: "switch", cause: causeOf(account, { kind: "invalid-key" }) };
+        }
         recordUsage(account, result.usage, settledAt);
         const exhausted = exhaustedWindow(result.usage, settledAt);
         if (exhausted !== null) {
@@ -773,17 +800,32 @@ export function createSwitcher(deps: SwitcherDeps) {
     account: Account,
     state: Classification,
     tried: Set<string>,
-    cancelled: () => boolean,
+    signal: AbortSignal,
   ): Promise<ResolvedChoice | undefined> {
     tried.add(account.id);
     const beforeCheckedAt = account.checkedAt;
-    const credential = await keyFor(account.id);
-    if (cancelled() || credential === undefined) return undefined;
+    const credential = await keyFor(account.id, signal);
+    if (stopped || signal.aborted || credential === undefined) return undefined;
     const rotated = beforeCheckedAt !== null && account.checkedAt === null;
     if (current === account.id) {
       currentReason = !rotated && state.kind === "eligible" ? STICKY : STICKY_UNKNOWN;
     }
     return { account, credential };
+  }
+
+  /** The host's own key went out, so its response says nothing about the current account unless the keys match. */
+  function passThroughState(request: Request): RequestState {
+    const key = requestKey(request.headers);
+    const digest = key === undefined ? undefined : keyDigest(key);
+    const owns = (id: string): boolean => digest !== undefined && sameDigest(keyDigests.get(id), digest);
+    const accountID =
+      current !== null && owns(current) ? current : (accounts.find((account) => owns(account.id))?.id ?? null);
+    return {
+      accountID,
+      digest,
+      tried: new Set(accountID === null ? [] : [accountID]),
+      retryTemplate: undefined,
+    };
   }
 
   type RecoveryOutcome =
@@ -794,34 +836,31 @@ export function createSwitcher(deps: SwitcherDeps) {
   async function pickAfterRecovery(
     tried: Set<string>,
     syncedInInit: boolean,
-    cancelled: () => boolean,
+    signal: AbortSignal,
   ): Promise<RecoveryOutcome> {
-    let next = await pickWithKey(tried);
+    const cancelled = (): boolean => stopped || signal.aborted;
+    let next = await pickWithKey(tried, signal);
     if (cancelled()) return { kind: "none" };
     if (next === undefined) {
-      if (await detectKeyRotations(accounts.filter((a) => !a.disabled && !tried.has(a.id)))) {
+      if (await detectKeyRotations(accounts.filter((a) => !a.disabled && !tried.has(a.id)), signal)) {
         if (cancelled()) return { kind: "none" };
-        next = await pickWithKey(tried);
+        next = await pickWithKey(tried, signal);
       }
     }
     if (cancelled()) return { kind: "none" };
     if (next === undefined && !syncedInInit) {
-      await syncAccountsBounded();
+      await syncAccountsBounded(signal);
       if (cancelled()) return { kind: "none" };
       const afterSync = currentAccount();
       if (afterSync !== undefined && !tried.has(afterSync.id)) {
         const afterState = classify(afterSync, deps.now());
         if (isUsable(afterState)) {
-          tried.add(afterSync.id);
-          const credential = await keyFor(afterSync.id);
+          const kept = await tryKeepCurrent(afterSync, afterState, tried, signal);
           if (cancelled()) return { kind: "none" };
-          if (credential !== undefined) {
-            currentReason = afterState.kind === "eligible" ? STICKY : STICKY_UNKNOWN;
-            return { kind: "current", choice: { account: afterSync, credential } };
-          }
+          if (kept !== undefined) return { kind: "current", choice: kept };
         }
       }
-      next = await pickWithKey(tried);
+      next = await pickWithKey(tried, signal);
     }
     if (cancelled() || next === undefined) return { kind: "none" };
     return { kind: "next", choice: next };
@@ -845,7 +884,8 @@ export function createSwitcher(deps: SwitcherDeps) {
       if (stopped) return ready ?? Promise.resolve();
       if (ready === null) {
         const run = boot().then((ok) => {
-          if (!ok && ready === run) ready = null;
+          if (ok) booted = true;
+          else if (ready === run) ready = null;
         });
         ready = run;
       }
@@ -883,13 +923,7 @@ export function createSwitcher(deps: SwitcherDeps) {
 
     async status(label?: string): Promise<string> {
       await api.init();
-      let synced = false;
-      try {
-        await syncAccounts();
-        synced = true;
-      } catch {
-        synced = false;
-      }
+      const synced = await syncAccountsBounded();
       await detectKeyRotations();
       await refreshIfStale(synced);
 
@@ -905,7 +939,7 @@ export function createSwitcher(deps: SwitcherDeps) {
         const cancelled = (): boolean => stopped || signal.aborted;
         if (cancelled()) return;
         const beforeSyncEpoch = syncEpoch;
-        await api.init();
+        await untilAborted(api.init(), signal);
         if (cancelled()) return;
         const syncedInInit = syncEpoch !== beforeSyncEpoch;
         const tried = new Set<string>();
@@ -915,17 +949,24 @@ export function createSwitcher(deps: SwitcherDeps) {
           if (currentLabel === null) {
             await awaitStartupUsage(signal);
             if (cancelled()) return;
+            if (!booted && accounts.length > 0) {
+              // The host answered only after startup gave up: restore the stored choice before making a new one.
+              await untilAborted(api.init(), signal);
+              if (cancelled()) return;
+            }
           }
           chosen = await serialize(async () => {
             if (cancelled()) return undefined;
             const existing = currentAccount();
-            if (existing !== undefined && usableAsCurrent(existing, deps.now())) {
-              tried.add(existing.id);
-              const credential = await keyFor(existing.id);
-              if (cancelled()) return undefined;
-              if (credential !== undefined) return { account: existing, credential };
+            if (existing !== undefined) {
+              const existingState = classify(existing, deps.now());
+              if (isUsable(existingState)) {
+                const kept = await tryKeepCurrent(existing, existingState, tried, signal);
+                if (cancelled()) return undefined;
+                if (kept !== undefined) return kept;
+              }
             }
-            const recovered = await pickAfterRecovery(tried, syncedInInit, cancelled);
+            const recovered = await pickAfterRecovery(tried, syncedInInit, signal);
             if (recovered.kind === "none") return undefined;
             if (recovered.kind === "current") return recovered.choice;
             const next = recovered.choice;
@@ -945,7 +986,7 @@ export function createSwitcher(deps: SwitcherDeps) {
           const initial = currentAccount()!;
           const state = classify(initial, deps.now());
           if (isUsable(state)) {
-            chosen = await tryKeepCurrent(initial, state, tried, cancelled);
+            chosen = await tryKeepCurrent(initial, state, tried, signal);
             if (cancelled()) return;
           }
           if (chosen === undefined) {
@@ -954,17 +995,17 @@ export function createSwitcher(deps: SwitcherDeps) {
               const active = currentAccount();
               if (active !== undefined && !tried.has(active.id)) {
                 if (!usableAsCurrent(active, deps.now()) && !active.disabled) {
-                  await detectKeyRotations([active]);
+                  await detectKeyRotations([active], signal);
                   if (cancelled()) return undefined;
                 }
                 const activeState = classify(active, deps.now());
                 if (isUsable(activeState)) {
-                  const kept = await tryKeepCurrent(active, activeState, tried, cancelled);
+                  const kept = await tryKeepCurrent(active, activeState, tried, signal);
                   if (cancelled()) return undefined;
                   if (kept !== undefined) return kept;
                 }
               }
-              const recovered = await pickAfterRecovery(tried, syncedInInit, cancelled);
+              const recovered = await pickAfterRecovery(tried, syncedInInit, signal);
               if (recovered.kind === "none") return undefined;
               if (recovered.kind === "current") return recovered.choice;
               const next = recovered.choice;
@@ -979,7 +1020,11 @@ export function createSwitcher(deps: SwitcherDeps) {
           }
         }
 
-        if (cancelled() || chosen === undefined) return;
+        if (cancelled()) return;
+        if (chosen === undefined) {
+          requests.set(input.request, passThroughState(input.request));
+          return;
+        }
         const replaced = withKey(input.request, chosen.credential);
         requests.set(replaced, {
           accountID: chosen.account.id,
@@ -1015,11 +1060,11 @@ export function createSwitcher(deps: SwitcherDeps) {
           const signal = input.request.signal;
           const cancelled = (): boolean => stopped || signal.aborted;
           if (cancelled()) return;
-          await api.init();
+          await untilAborted(api.init(), signal);
           if (cancelled()) return;
           base = state?.retryTemplate ?? cloneRequest(input.request);
           if (base === undefined) return;
-          let accountID = state?.accountID ?? current;
+          let accountID = state === undefined ? current : state.accountID;
           let digest = state?.digest;
           const tried = new Set<string>(state?.tried ?? (accountID === null ? [] : [accountID]));
           const reads: LimitReads = { endpointTimedOut: false };
@@ -1060,20 +1105,20 @@ export function createSwitcher(deps: SwitcherDeps) {
                 usableAsCurrent(active, now)
               ) {
                 tried.add(active.id);
-                const credential = await keyFor(active.id);
+                const credential = await keyFor(active.id, signal);
                 if (cancelled()) return undefined;
                 if (credential !== undefined) return { account: active, credential };
                 activeFailed = true;
               }
-              await detectKeyRotations(accounts.filter((a) => !a.disabled && !tried.has(a.id)));
+              await detectKeyRotations(accounts.filter((a) => !a.disabled && !tried.has(a.id)), signal);
               if (cancelled()) return undefined;
-              let next = await pickWithKey(tried);
+              let next = await pickWithKey(tried, signal);
               if (cancelled()) return undefined;
               if (next === undefined && !synced) {
                 synced = true;
-                await syncAccountsBounded();
+                await syncAccountsBounded(signal);
                 if (cancelled()) return undefined;
-                next = await pickWithKey(tried);
+                next = await pickWithKey(tried, signal);
               }
               if (cancelled() || next === undefined) return undefined;
               const switchCause =

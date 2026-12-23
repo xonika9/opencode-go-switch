@@ -59,6 +59,8 @@ export default Plugin.define({
   async setup(ctx) {
     const options = readOptions(ctx.options);
     let connections = new Map<string, IntegrationConnection>();
+    let loadSeq = 0;
+    let appliedLoadSeq = 0;
     const disposers: Array<() => Promise<void> | void> = [];
     let emitSwitch: ((event: { label: string; reason: string }) => Promise<void>) | undefined;
     let disposed = false;
@@ -70,6 +72,7 @@ export default Plugin.define({
       options,
       loadAccounts: async (): Promise<readonly AccountInfo[]> => {
         if (disposed) return [];
+        const seq = ++loadSeq;
         const result = await ctx.integration.get({ integrationID: options.integrationID });
         if (disposed) return [];
         const next = new Map<string, IntegrationConnection>();
@@ -84,7 +87,11 @@ export default Plugin.define({
           });
         }
         if (disposed) return [];
-        connections = next;
+        // The switcher drops an account list that arrives after a newer one; the connections must follow the same order.
+        if (seq >= appliedLoadSeq) {
+          appliedLoadSeq = seq;
+          connections = next;
+        }
         return infos;
       },
       resolveKey: async (accountID) => {

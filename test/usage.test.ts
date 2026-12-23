@@ -316,7 +316,7 @@ describe("fetchUsage", () => {
     expect(trimmed.calls[0]?.url).toBe("https://go.example.com/zen/go/v1/usage");
     expect(headersOf(trimmed.calls[0]?.init)["x-opencode-org-id"]).toBe("org-42");
 
-    for (const orgID of ["org-1\r\nX-Injected: 1", "org-1\n", "org-1\r", "org-1\0", "org\t1"]) {
+    for (const orgID of ["org-1\r\nX-Injected: 1", "org-1\n", "org-1\r", "org-1\0", "org\t1", "org-\x011", "орг"]) {
       const fake = recorder(okBody);
       const result = await fetchUsage({ key: KEY, metadata: { orgID } }, options(fake.fetch));
       expect(result.type).toBe("usage");

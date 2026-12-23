@@ -79,7 +79,7 @@ interface FakeHost {
   readonly rpcThrows?: boolean;
   readonly throwOnDispose?: string;
   readonly toolThrows?: boolean;
-  readonly connections?: readonly FakeConnection[] | (() => readonly unknown[]);
+  readonly connections?: readonly FakeConnection[] | (() => readonly unknown[] | Promise<readonly unknown[]>);
   readonly keys?: { readonly c9: string; readonly c95: string };
   readonly resolve?: (connection: FakeConnection) => Promise<unknown>;
   readonly initialStorage?: Readonly<Record<string, unknown>>;
@@ -140,7 +140,7 @@ function fakeContext(options: Record<string, unknown> = {}, host: FakeHost = {})
       get: async (input: { integrationID: string }) => {
         integrationGets.push(input);
         const connections =
-          typeof host.connections === "function" ? host.connections() : (host.connections ?? defaultConnections);
+          typeof host.connections === "function" ? await host.connections() : (host.connections ?? defaultConnections);
         return { location: {}, data: { id: input.integrationID, name: "OpenCode Go", methods: [], connections } };
       },
       connection: {
@@ -473,6 +473,48 @@ describe("server plugin wiring", () => {
     const input = requestInput();
     await fake.hooks[0]?.run(input);
     expect(input.request.headers.get("authorization")).toBe(`Bearer ${KEY_NINE}`);
+
+    await cleanup?.();
+  });
+
+  test("an account list that arrives after a newer one does not take the new account's connection away", async () => {
+    stubFetch(() => new Response(usagePayload, { status: 200 }));
+    const nine = { type: "credential", id: "c9", label: "cooper9", method: "key" };
+    const ninetyFive = { type: "credential", id: "c95", label: "cooper95", method: "key" };
+    const gate = Promise.withResolvers<void>();
+    let connected: readonly FakeConnection[] = [nine];
+    let delayNext = false;
+    let delayed = false;
+    const fake = fakeContext(
+      { pollIntervalMs: 0 },
+      {
+        connections: async () => {
+          const snapshot = connected;
+          if (delayNext) {
+            delayNext = false;
+            delayed = true;
+            await gate.promise;
+          }
+          return snapshot;
+        },
+      },
+    );
+    const plugin = await loadServer();
+    const cleanup = await plugin.setup(fake.ctx as never);
+    await fake.tool().execute({}, {});
+
+    delayNext = true;
+    const older = fake.tool().execute({}, {});
+    await waitFor(() => delayed, 1_000);
+    connected = [nine, ninetyFive];
+    expect((await fake.tool().execute({ select: "cooper95" }, {})).content).toContain("current: cooper95");
+    gate.resolve();
+
+    expect((await older).content).toContain("cooper95 (current) - eligible");
+    const input = requestInput();
+    await fake.hooks[0]?.run(input);
+    expect(input.request.headers.get("authorization")).toBe(`Bearer ${KEY_NINETY_FIVE}`);
+    expect(fake.storage.get("opencode-go-switch.current")).toBe("c95");
 
     await cleanup?.();
   });

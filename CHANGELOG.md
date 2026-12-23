@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Fixed
+
+- A host call that never answers (listing accounts, reading the stored choice, or resolving a key) no longer hangs requests, account switches, or shutdown: each wait is bounded by `usageTimeoutMs`, and cancelling a request or stopping the plugin ends it at once. A key lookup that times out does not mark the key invalid, and a startup that timed out is retried on the next request.
+- In OpenCode, an account list that arrives after a newer one no longer hides a newly connected account's key and marks it `invalid key`.
+- A `401` for a request sent with the host's own key, when no account could take it, no longer marks the current account's key invalid unless that key was the one sent.
+- Usage and model requests now apply the same check to a credential's `orgID`: both send it or both omit it. A value with control characters or characters outside Latin-1 is omitted.
+- A slow save of an earlier account choice can no longer replace a newer choice and come back after a restart.
+- A usage read started for a `429` or `402` no longer clears the `invalid key` mark set by a `401` that arrived while the read was in flight.
+- `go_accounts` no longer says the current account still has headroom when it was re-enabled with a new key and its usage is not known yet.
+
+### Documentation
+
+- The README now explains the `(limited)` marker in `go_accounts` and that the usage endpoint must return its windows inside a `usage` object.
+
 ## 26.12.1801 - 2026-12-18
 
 ### Added
