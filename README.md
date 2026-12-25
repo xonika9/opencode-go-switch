@@ -40,6 +40,8 @@ The plugin only reacts to the provider response for the `opencode-go` provider (
 
 The retry loop repeats while responses are `429`, `402`, or `401` and an untried account remains.
 
+A retry needs a copy of the request. A request the plugin lets through under the host's own key (it had no account to apply at that moment) has no such copy, so once a `POST` body has been sent it cannot be replayed. A `401`, `429`, or `402` on it is still judged as above: it updates the account whose key was sent and switches the current account for later requests when a switch is called for, but the host receives the provider's original response.
+
 OpenCode has its own retry for failed requests. The plugin declines it (`retry: false`) only for `429` and `402` when there is at least one account and every account is still out at the scheduled retry time (`now + delay`) for a confirmed reason: an exhausted window, an invalid key, or a disabled connection. Retrying would just hit the same wall. In every other case the decision is left alone, including when an exhausted window resets before the retry fires or when an account is merely cooling down or has unknown usage, because OpenCode's retry may still succeed.
 
 ## What you see
@@ -165,7 +167,7 @@ Refusals keep the tool from moving to an account that cannot serve a request; th
 
 ## Pi
 
-Built and tested against Pi 1.6.0. Install the extension and reload:
+Built and tested against Pi 1.6.0. It needs Node.js 22.19.0 or newer, the same minimum as Pi 1.6.0. Install the extension and reload:
 
 ```bash
 pi install npm:opencode-go-switch

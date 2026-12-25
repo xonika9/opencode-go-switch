@@ -41,7 +41,6 @@ This repository is the public source of one npm package that switches between Op
 ## Git
 
 - Do not commit, push, tag, or publish unless the user explicitly requests it.
-- Preserve unrelated and user-owned changes. Never discard work with `git checkout`, `git reset --hard`, or a similar shortcut.
 
 <!-- x9-context-files-generator:execution:start -->
 ## Execution discipline
@@ -54,7 +53,8 @@ Shared defaults from the `x9-context-files-generator` template. Repository-speci
 
 ### Local
 
-- When changing request/response hooks, retry logic, or usage timeouts, read `docs/performance/README.md` for the local measurement harness and latency guards (`limitUsageBudgetMs`, `usageTimeoutMs`, request-template release).
+- When changing request/response hooks, retry logic, or usage timeouts, preserve three guards: `limitUsageBudgetMs` (2 s) bounds usage reads on a limit; `usageTimeoutMs` bounds startup and host waits (account list, stored choice, keys) against an unresponsive endpoint or host (do not remove either without another bound); and `onResponse` releases the per-request cloned retry template.
+- For the local measurement harness on those paths, read `docs/performance/README.md` if present; `/docs/` is gitignored and lives only in the main checkout (in a git worktree, locate it via `$(git rev-parse --git-common-dir)/../docs/performance/README.md`).
 
 <!-- x9-context-files-generator:execution:end -->
 

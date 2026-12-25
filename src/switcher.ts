@@ -286,9 +286,9 @@ export function createSwitcher(deps: SwitcherDeps) {
     if (active !== undefined) currentLabel = active.label;
   }
 
-  function syncAccountsBounded(signal?: AbortSignal): Promise<boolean> {
+  function syncAccountsBounded(signal?: AbortSignal, sync: () => Promise<void> = syncAccounts): Promise<boolean> {
     return withHostDeadline(
-      syncAccounts().then(
+      sync().then(
         () => true,
         () => false,
       ),
@@ -429,7 +429,8 @@ export function createSwitcher(deps: SwitcherDeps) {
 
   async function boot(): Promise<boolean> {
     if (stopped) return true;
-    const synced = await syncAccountsBounded();
+    // A list that fails outright is asked for once more under the same deadline; one that never answers is not.
+    const synced = await syncAccountsBounded(undefined, () => syncAccounts().catch(() => syncAccounts()));
     if (stopped) return true;
     if (!synced) return false;
     startupPoll = refresh({ skipSync: true });
@@ -484,9 +485,9 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   async function awaitStartupUsage(signal: AbortSignal): Promise<void> {
-    if (stopped || signal.aborted || startupWaitDone) return;
+    if (stopped || signal.aborted || startupWaitDone || startupPoll === null) return;
     startupWait ??= withDeadline(
-      startupPoll ?? refresh(),
+      startupPoll,
       deps.options.usageTimeoutMs,
       () => undefined,
       lifecycle.signal,
@@ -720,13 +721,14 @@ export function createSwitcher(deps: SwitcherDeps) {
     const wait = retryAfterMs(response.headers.get("retry-after"), settledAt);
     const cooldownMs = wait ?? deps.options.fallbackCooldownMs;
     const until = settledAt + cooldownMs;
-    account.cooldownUntil = until;
+    const nextUntil = account.cooldownUntil === null ? until : Math.max(account.cooldownUntil, until);
+    account.cooldownUntil = nextUntil;
     bumpRevision(account);
     if (!reads.endpointTimedOut) void refresh({ excludeIDs: new Set([account.id]) });
     const state = classify(account, settledAt);
     return {
       kind: "switch",
-      cause: isUsable(state) ? causeOf(account, { kind: "cooldown", until }) : causeOf(account, state),
+      cause: isUsable(state) ? causeOf(account, { kind: "cooldown", until: nextUntil }) : causeOf(account, state),
     };
   }
 
@@ -876,7 +878,6 @@ export function createSwitcher(deps: SwitcherDeps) {
       }, deps.options.pollIntervalMs);
       timer.unref?.();
     }
-    if (!stopped) void (startupPoll ?? refresh());
   }
 
   const api = {
@@ -941,7 +942,7 @@ export function createSwitcher(deps: SwitcherDeps) {
         const beforeSyncEpoch = syncEpoch;
         await untilAborted(api.init(), signal);
         if (cancelled()) return;
-        const syncedInInit = syncEpoch !== beforeSyncEpoch;
+        const syncedInInit = syncEpoch !== beforeSyncEpoch || !booted;
         const tried = new Set<string>();
         let chosen: ResolvedChoice | undefined;
 
@@ -1063,7 +1064,6 @@ export function createSwitcher(deps: SwitcherDeps) {
           await untilAborted(api.init(), signal);
           if (cancelled()) return;
           base = state?.retryTemplate ?? cloneRequest(input.request);
-          if (base === undefined) return;
           let accountID = state === undefined ? current : state.accountID;
           let digest = state?.digest;
           const tried = new Set<string>(state?.tried ?? (accountID === null ? [] : [accountID]));
@@ -1130,7 +1130,7 @@ export function createSwitcher(deps: SwitcherDeps) {
             });
             if (cancelled() || chosen === undefined) return;
 
-            const template = cloneRequest(base);
+            const template = base === undefined ? undefined : cloneRequest(base);
             if (template === undefined) return;
             const superseded = response;
             response = await (input.fetch ?? deps.fetch)(withKey(template, chosen.credential, "manual"));

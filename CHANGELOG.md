@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Fixed
+
+- A `401`, `429`, or `402` on a consumed `POST` request that passed through without a retry template now still marks an invalid key or records cooldown/exhaustion and switches the current account for subsequent requests.
+- Concurrent `429` or `402` responses on the same account no longer shorten an existing longer cooldown when a later response carries a shorter `Retry-After` or falls back to `fallbackCooldownMs`.
+- A hanging account list during startup now waits for a single `usageTimeoutMs` bound on the first request instead of spawning a duplicate load and waiting twice.
+- Updated `package.json` `engines.node` to `>=22.19.0` to match Pi peer requirements and updated `prepublishOnly` to validate `test/boundaries.test.ts` against freshly built `dist/`.
+
 ## 26.12.2301 - 2026-12-23
 
 ### Fixed
