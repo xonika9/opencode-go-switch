@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+## 26.12.2501 - 2026-12-25
+
 ### Fixed
 
 - A `401`, `429`, or `402` on a consumed `POST` request that passed through without a retry template now still marks an invalid key or records cooldown/exhaustion and switches the current account for subsequent requests.
