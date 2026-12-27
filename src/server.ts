@@ -86,7 +86,6 @@ export default Plugin.define({
             disabled: connection.status != null,
           });
         }
-        if (disposed) return [];
         // The switcher drops an account list that arrives after a newer one; the connections must follow the same order.
         if (seq >= appliedLoadSeq) {
           appliedLoadSeq = seq;

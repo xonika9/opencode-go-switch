@@ -439,8 +439,6 @@ export function createSwitcher(deps: SwitcherDeps) {
     if (stopped) return true;
     if (!synced) return false;
     startupPoll = refresh({ skipSync: true }).catch(() => undefined);
-    startupWait = null;
-    startupWaitDone = false;
     const stored = await withHostDeadline(deps.loadCurrent(), () => undefined);
     if (stopped) return true;
     const restored = stored === undefined || current !== null ? undefined : find(stored);
