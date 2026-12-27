@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+## 26.12.2701 - 2026-12-27
+
 ### Fixed
 
 - An account label that accidentally contains the account's API key (8+ characters) is now redacted to the account id (or `account`) in status output, switch history, and notifications once the key is resolved, and stays redacted across subsequent account syncs until renamed.
