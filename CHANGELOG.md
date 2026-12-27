@@ -8,6 +8,15 @@ All notable changes to this project are documented in this file. The format is b
 
 - An account label or id made only of control or ANSI characters now falls back to `account` instead of leaking raw control characters into status and switch notifications.
 - Overlapping Pi state saves now serialize the freshness check and rename, so an older write cannot replace a newer account choice.
+- A recovery path that picks the account that is already current no longer records a self-switch (`from` and `to` the same) or repeats activation and notification.
+- `onResponse` failover now chooses an already usable account before scanning key rotations on unrelated accounts, so a hanging credential lookup on another account no longer delays a retry.
+- Non-string API keys are treated as invalid, and a non-string `OPENCODE_GO_LABEL` in Pi's `auth.json` falls back to the slot id, instead of throwing while loading status or accounts. Background refresh failures are caught instead of surfacing as unhandled rejections.
+- `onRetry` now syncs the account list (bounded by `usageTimeoutMs`) before declining OpenCode's retry, so a newly connected account keeps the retry; a failed or timed-out sync also leaves the retry intact.
+- `go_accounts` status no longer waits a second `usageTimeoutMs` on a hanging account list when startup has just tried to load it, while status after startup still discovers newly connected accounts.
+
+### Documentation
+
+- The README now notes that pass-through requests without a body can be retried, that `onRetry` checks the account list before declining, and that `Retry-After` waits are capped at 30 days.
 
 ## 26.12.2501 - 2026-12-25
 

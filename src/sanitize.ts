@@ -5,7 +5,8 @@ const ANSI_ESCAPE =
 
 const CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
 
-export function normalizeKey(raw: string): string | undefined {
+export function normalizeKey(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   if (trimmed === "" || INVALID_KEY_CHARS.test(trimmed)) return undefined;
   return trimmed;
@@ -21,7 +22,8 @@ export function normalizeOrgID(raw: unknown): string | undefined {
   return trimmed === "" || trimmed.includes("\t") ? undefined : trimmed;
 }
 
-export function sanitizeLabel(raw: string): string {
+export function sanitizeLabel(raw: unknown): string {
+  if (typeof raw !== "string") return "";
   return raw
     .replace(ANSI_ESCAPE, "")
     .replace(CONTROL_CHARS, "")

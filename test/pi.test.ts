@@ -886,6 +886,19 @@ describe("accounts", () => {
     expect(status).not.toContain("\t");
   });
 
+  test("a non-string OPENCODE_GO_LABEL falls back to the slot id without crashing load", async () => {
+    fakeGo(new Set());
+    const odd = {
+      type: "api_key",
+      key: KEY_ONE,
+      env: { OPENCODE_GO_LABEL: 123 },
+    } as unknown as ApiKeyCredential;
+    const runtime = await createRuntime({ [GO]: odd });
+    const accounts = createPiAccounts(runtime.registry);
+    expect(await accounts.load()).toEqual([{ id: GO, label: GO, disabled: false }]);
+    accounts.dispose();
+  });
+
   test("marks whitespace-only and newline-containing Pi keys invalid and fails over to the next valid account", async () => {
     const sent = fakeGo(new Set());
     const { registry, command } = await startedWith({

@@ -98,6 +98,10 @@ function startupReason(account: Account, now: number): string {
   return futureMonthlyReset(account, now) !== null ? STARTUP_RESET : STARTUP_ELIGIBLE;
 }
 
+function stickyReason(state: Classification, rotated: boolean): string {
+  return !rotated && state.kind === "eligible" ? STICKY : STICKY_UNKNOWN;
+}
+
 /** Headers that carry the bare key: Anthropic's and Google's. */
 const KEY_HEADERS = ["x-api-key", "x-goog-api-key"] as const;
 
@@ -434,7 +438,7 @@ export function createSwitcher(deps: SwitcherDeps) {
     const synced = await syncAccountsBounded(undefined, () => syncAccounts().catch(() => syncAccounts()));
     if (stopped) return true;
     if (!synced) return false;
-    startupPoll = refresh({ skipSync: true });
+    startupPoll = refresh({ skipSync: true }).catch(() => undefined);
     startupWait = null;
     startupWaitDone = false;
     const stored = await withHostDeadline(deps.loadCurrent(), () => undefined);
@@ -541,6 +545,11 @@ export function createSwitcher(deps: SwitcherDeps) {
 
   async function switchTo(account: Account, reason: string, cause: string): Promise<void> {
     if (stopped) return;
+    if (account.id === current) {
+      currentLabel = account.label;
+      currentReason = stickyReason(classify(account, deps.now()), false);
+      return;
+    }
     const previous = currentAccount()?.label ?? currentLabel;
     current = account.id;
     currentLabel = account.label;
@@ -703,7 +712,7 @@ export function createSwitcher(deps: SwitcherDeps) {
         recordUsage(account, result.usage, settledAt);
         const exhausted = exhaustedWindow(result.usage, settledAt);
         if (exhausted !== null) {
-          void refresh({ excludeIDs: new Set([account.id]) });
+          void refresh({ excludeIDs: new Set([account.id]) }).catch(() => undefined);
           return {
             kind: "switch",
             cause: causeOf(account, { kind: "exhausted", label: exhausted.label, until: exhausted.until }),
@@ -725,7 +734,7 @@ export function createSwitcher(deps: SwitcherDeps) {
     const nextUntil = account.cooldownUntil === null ? until : Math.max(account.cooldownUntil, until);
     account.cooldownUntil = nextUntil;
     bumpRevision(account);
-    if (!reads.endpointTimedOut) void refresh({ excludeIDs: new Set([account.id]) });
+    if (!reads.endpointTimedOut) void refresh({ excludeIDs: new Set([account.id]) }).catch(() => undefined);
     const state = classify(account, settledAt);
     return {
       kind: "switch",
@@ -811,7 +820,7 @@ export function createSwitcher(deps: SwitcherDeps) {
     if (stopped || signal.aborted || credential === undefined) return undefined;
     const rotated = beforeCheckedAt !== null && account.checkedAt === null;
     if (current === account.id) {
-      currentReason = !rotated && state.kind === "eligible" ? STICKY : STICKY_UNKNOWN;
+      currentReason = stickyReason(state, rotated);
     }
     return { account, credential };
   }
@@ -831,42 +840,85 @@ export function createSwitcher(deps: SwitcherDeps) {
     };
   }
 
-  type RecoveryOutcome =
-    | { readonly kind: "none" }
-    | { readonly kind: "current"; readonly choice: ResolvedChoice }
-    | { readonly kind: "next"; readonly choice: ResolvedChoice };
+  interface SyncState {
+    synced: boolean;
+  }
 
   async function pickAfterRecovery(
     tried: Set<string>,
-    syncedInInit: boolean,
+    syncState: SyncState,
     signal: AbortSignal,
-  ): Promise<RecoveryOutcome> {
+  ): Promise<ResolvedChoice | undefined> {
     const cancelled = (): boolean => stopped || signal.aborted;
     let next = await pickWithKey(tried, signal);
-    if (cancelled()) return { kind: "none" };
+    if (cancelled()) return undefined;
     if (next === undefined) {
       if (await detectKeyRotations(accounts.filter((a) => !a.disabled && !tried.has(a.id)), signal)) {
-        if (cancelled()) return { kind: "none" };
+        if (cancelled()) return undefined;
         next = await pickWithKey(tried, signal);
       }
     }
-    if (cancelled()) return { kind: "none" };
-    if (next === undefined && !syncedInInit) {
+    if (cancelled()) return undefined;
+    if (next === undefined && !syncState.synced) {
+      syncState.synced = true;
       await syncAccountsBounded(signal);
-      if (cancelled()) return { kind: "none" };
+      if (cancelled()) return undefined;
       const afterSync = currentAccount();
       if (afterSync !== undefined && !tried.has(afterSync.id)) {
         const afterState = classify(afterSync, deps.now());
         if (isUsable(afterState)) {
           const kept = await tryKeepCurrent(afterSync, afterState, tried, signal);
-          if (cancelled()) return { kind: "none" };
-          if (kept !== undefined) return { kind: "current", choice: kept };
+          if (cancelled()) return undefined;
+          if (kept !== undefined) return kept;
         }
       }
       next = await pickWithKey(tried, signal);
     }
-    if (cancelled() || next === undefined) return { kind: "none" };
-    return { kind: "next", choice: next };
+    if (cancelled()) return undefined;
+    return next;
+  }
+
+  interface FailoverInput {
+    readonly tried: Set<string>;
+    readonly syncState: SyncState;
+    readonly signal: AbortSignal;
+    readonly active?: Account;
+    readonly rotateActive?: boolean;
+    readonly excludeActiveID?: string | null;
+    readonly causeFor: (
+      next: Account,
+      failedActive: Account | undefined,
+    ) => { readonly cause: string; readonly reason: string };
+  }
+
+  async function failover(input: FailoverInput): Promise<ResolvedChoice | undefined> {
+    const { tried, signal } = input;
+    const cancelled = (): boolean => stopped || signal.aborted;
+    let failedActive: Account | undefined;
+    const active = input.active;
+    if (active !== undefined && !tried.has(active.id) && active.id !== input.excludeActiveID) {
+      if (input.rotateActive === true && !usableAsCurrent(active, deps.now()) && !active.disabled) {
+        await detectKeyRotations([active], signal);
+        if (cancelled()) return undefined;
+      }
+      const state = classify(active, deps.now());
+      if (isUsable(state)) {
+        const kept = await tryKeepCurrent(active, state, tried, signal);
+        if (cancelled()) return undefined;
+        if (kept !== undefined) return kept;
+        failedActive = active;
+      }
+    }
+    const next = await pickAfterRecovery(tried, input.syncState, signal);
+    if (cancelled() || next === undefined) return undefined;
+    if (next.account.id === current) {
+      currentLabel = next.account.label;
+      currentReason = stickyReason(classify(next.account, deps.now()), false);
+      return next;
+    }
+    const { cause, reason } = input.causeFor(next.account, failedActive);
+    await switchTo(next.account, reason, cause);
+    return next;
   }
 
   async function begin(): Promise<void> {
@@ -875,7 +927,7 @@ export function createSwitcher(deps: SwitcherDeps) {
     if (stopped) return;
     if (timer === null && deps.options.pollIntervalMs > 0) {
       timer = setInterval(() => {
-        if (!stopped) void refresh();
+        if (!stopped) void refresh().catch(() => undefined);
       }, deps.options.pollIntervalMs);
       timer.unref?.();
     }
@@ -924,8 +976,10 @@ export function createSwitcher(deps: SwitcherDeps) {
     },
 
     async status(label?: string): Promise<string> {
+      const beforeSyncEpoch = syncEpoch;
       await api.init();
-      const synced = await syncAccountsBounded();
+      const bootAttemptedSync = syncEpoch !== beforeSyncEpoch;
+      const synced = bootAttemptedSync ? booted : await syncAccountsBounded();
       await detectKeyRotations();
       await refreshIfStale(synced);
 
@@ -943,7 +997,7 @@ export function createSwitcher(deps: SwitcherDeps) {
         const beforeSyncEpoch = syncEpoch;
         await untilAborted(api.init(), signal);
         if (cancelled()) return;
-        const syncedInInit = syncEpoch !== beforeSyncEpoch || !booted;
+        const syncState: SyncState = { synced: syncEpoch !== beforeSyncEpoch || !booted };
         const tried = new Set<string>();
         let chosen: ResolvedChoice | undefined;
 
@@ -960,29 +1014,24 @@ export function createSwitcher(deps: SwitcherDeps) {
           chosen = await serialize(async () => {
             if (cancelled()) return undefined;
             const existing = currentAccount();
-            if (existing !== undefined) {
-              const existingState = classify(existing, deps.now());
-              if (isUsable(existingState)) {
-                const kept = await tryKeepCurrent(existing, existingState, tried, signal);
-                if (cancelled()) return undefined;
-                if (kept !== undefined) return kept;
-              }
-            }
-            const recovered = await pickAfterRecovery(tried, syncedInInit, signal);
-            if (recovered.kind === "none") return undefined;
-            if (recovered.kind === "current") return recovered.choice;
-            const next = recovered.choice;
-            if (existing !== undefined) {
-              const cause = unavailableCause(existing, classify(existing, deps.now()));
-              await switchTo(next.account, `switched: ${cause}`, cause);
-            } else if (currentLabel !== null) {
-              const cause = `${currentLabel} removed`;
-              await switchTo(next.account, `switched: ${cause}`, cause);
-            } else {
-              const reason = startupReason(next.account, deps.now());
-              await switchTo(next.account, reason, reason);
-            }
-            return next;
+            return await failover({
+              tried,
+              syncState,
+              signal,
+              active: existing,
+              causeFor: (next) => {
+                if (existing !== undefined) {
+                  const cause = unavailableCause(existing, classify(existing, deps.now()));
+                  return { cause, reason: `switched: ${cause}` };
+                }
+                if (currentLabel !== null) {
+                  const cause = `${currentLabel} removed`;
+                  return { cause, reason: `switched: ${cause}` };
+                }
+                const reason = startupReason(next, deps.now());
+                return { cause: reason, reason };
+              },
+            });
           });
         } else {
           const initial = currentAccount()!;
@@ -995,29 +1044,21 @@ export function createSwitcher(deps: SwitcherDeps) {
             chosen = await serialize(async () => {
               if (cancelled()) return undefined;
               const active = currentAccount();
-              if (active !== undefined && !tried.has(active.id)) {
-                if (!usableAsCurrent(active, deps.now()) && !active.disabled) {
-                  await detectKeyRotations([active], signal);
-                  if (cancelled()) return undefined;
-                }
-                const activeState = classify(active, deps.now());
-                if (isUsable(activeState)) {
-                  const kept = await tryKeepCurrent(active, activeState, tried, signal);
-                  if (cancelled()) return undefined;
-                  if (kept !== undefined) return kept;
-                }
-              }
-              const recovered = await pickAfterRecovery(tried, syncedInInit, signal);
-              if (recovered.kind === "none") return undefined;
-              if (recovered.kind === "current") return recovered.choice;
-              const next = recovered.choice;
-              const failed = active ?? initial;
-              const cause =
-                active === undefined && currentLabel !== null
-                  ? `${currentLabel} removed`
-                  : unavailableCause(failed, classify(failed, deps.now()));
-              await switchTo(next.account, `switched: ${cause}`, cause);
-              return next;
+              return await failover({
+                tried,
+                syncState,
+                signal,
+                active,
+                rotateActive: true,
+                causeFor: () => {
+                  const failed = active ?? initial;
+                  const cause =
+                    active === undefined && currentLabel !== null
+                      ? `${currentLabel} removed`
+                      : unavailableCause(failed, classify(failed, deps.now()));
+                  return { cause, reason: `switched: ${cause}` };
+                },
+              });
             });
           }
         }
@@ -1069,7 +1110,7 @@ export function createSwitcher(deps: SwitcherDeps) {
           let digest = state?.digest;
           const tried = new Set<string>(state?.tried ?? (accountID === null ? [] : [accountID]));
           const reads: LimitReads = { endpointTimedOut: false };
-          let synced = false;
+          const syncState: SyncState = { synced: false };
 
           for (;;) {
             if (cancelled()) return;
@@ -1096,38 +1137,21 @@ export function createSwitcher(deps: SwitcherDeps) {
             if (cancelled()) return;
             const chosen = await serialize(async (): Promise<ResolvedChoice | undefined> => {
               if (cancelled()) return undefined;
-              const now = deps.now();
               const active = currentAccount();
-              let activeFailed = false;
-              if (
-                active !== undefined &&
-                active.id !== accountID &&
-                !tried.has(active.id) &&
-                usableAsCurrent(active, now)
-              ) {
-                tried.add(active.id);
-                const credential = await keyFor(active.id, signal);
-                if (cancelled()) return undefined;
-                if (credential !== undefined) return { account: active, credential };
-                activeFailed = true;
-              }
-              await detectKeyRotations(accounts.filter((a) => !a.disabled && !tried.has(a.id)), signal);
-              if (cancelled()) return undefined;
-              let next = await pickWithKey(tried, signal);
-              if (cancelled()) return undefined;
-              if (next === undefined && !synced) {
-                synced = true;
-                await syncAccountsBounded(signal);
-                if (cancelled()) return undefined;
-                next = await pickWithKey(tried, signal);
-              }
-              if (cancelled() || next === undefined) return undefined;
-              const switchCause =
-                activeFailed && active !== undefined
-                  ? unavailableCause(active, classify(active, deps.now()))
-                  : cause;
-              await switchTo(next.account, `switched: ${switchCause}`, switchCause);
-              return next;
+              return await failover({
+                tried,
+                syncState,
+                signal,
+                active,
+                excludeActiveID: accountID,
+                causeFor: (_next, failedActive) => {
+                  const switchCause =
+                    failedActive !== undefined
+                      ? unavailableCause(failedActive, classify(failedActive, deps.now()))
+                      : cause;
+                  return { cause: switchCause, reason: `switched: ${switchCause}` };
+                },
+              });
             });
             if (cancelled() || chosen === undefined) return;
 
@@ -1163,6 +1187,9 @@ export function createSwitcher(deps: SwitcherDeps) {
         if (!accounts.every((account) => confirmedOut(account, deps.now() + delay))) return;
         await detectKeyRotations();
         if (stopped) return;
+        if (!accounts.every((account) => confirmedOut(account, deps.now() + delay))) return;
+        const synced = await syncAccountsBounded();
+        if (stopped || !synced || accounts.length === 0) return;
         if (accounts.every((account) => confirmedOut(account, deps.now() + delay))) {
           input.decision = { retry: false };
         }

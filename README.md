@@ -33,16 +33,16 @@ The plugin only reacts to the provider response for the `opencode-go` provider (
 | `429` or `402` | A fresh read shows no window flagged as limited | Leaves the response alone: this limit did not come from a Go window. |
 | `429` or `402` | A fresh read confirms an exhausted window | Marks the account exhausted, switches, and retries with the next account. |
 | `429` or `402` | Fresh usage returns `401` | Marks the key invalid, switches, and retries. |
-| `429` or `402` | Usage cannot be read (timeout, network error, other HTTP error, odd shape), or a window is still flagged as limited after its reset time | Sets the account aside until `Retry-After` (measured once the usage check finishes), or `fallbackCooldownMs` when the header is missing, unparsable, zero, or in the past, switches, and retries. A later successful usage read does not end that cooldown early. |
+| `429` or `402` | Usage cannot be read (timeout, network error, other HTTP error, odd shape), or a window is still flagged as limited after its reset time | Sets the account aside until `Retry-After` (measured once the usage check finishes and capped at 30 days), or `fallbackCooldownMs` when the header is missing, unparsable, zero, or in the past, switches, and retries. A later successful usage read does not end that cooldown early. |
 | `401` | Either | Marks the key that was sent invalid, switches, and retries. |
 | `403` | Either | Returns the response unchanged: no switch, no state change. |
 | Any other status | Either | Returns the response unchanged. |
 
 The retry loop repeats while responses are `429`, `402`, or `401` and an untried account remains.
 
-A retry needs a copy of the request. A request the plugin lets through under the host's own key (it had no account to apply at that moment) has no such copy, so once a `POST` body has been sent it cannot be replayed. A `401`, `429`, or `402` on it is still judged as above: it updates the account whose key was sent and switches the current account for later requests when a switch is called for, but the host receives the provider's original response.
+A retry needs a copy of the request. A request the plugin lets through under the host's own key (it had no account to apply at that moment) can still be cloned and retried on the next account when it has no body (`GET` or `HEAD`), but once a `POST` body has been sent it cannot be replayed. A `401`, `429`, or `402` on it is still judged as above: it updates the account whose key was sent and switches the current account for later requests when a switch is called for, but the host receives the provider's original response.
 
-OpenCode has its own retry for failed requests. The plugin declines it (`retry: false`) only for `429` and `402` when there is at least one account and every account is still out at the scheduled retry time (`now + delay`) for a confirmed reason: an exhausted window, an invalid key, or a disabled connection. Retrying would just hit the same wall. In every other case the decision is left alone, including when an exhausted window resets before the retry fires or when an account is merely cooling down or has unknown usage, because OpenCode's retry may still succeed.
+OpenCode has its own retry for failed requests. The plugin declines it (`retry: false`) only for `429` and `402` when there is at least one account and every account is still out at the scheduled retry time (`now + delay`) for a confirmed reason: an exhausted window, an invalid key, or a disabled connection. Before declining, it checks the host's account list once (and key changes) for a newly connected or rotated account, which keeps the retry. Retrying would otherwise just hit the same wall. In every other case the decision is left alone, including when an exhausted window resets before the retry fires or when an account is merely cooling down or has unknown usage, because OpenCode's retry may still succeed.
 
 ## What you see
 
