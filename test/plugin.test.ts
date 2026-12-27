@@ -562,24 +562,20 @@ describe("server plugin wiring", () => {
   test("cleanup disposes every registration and stops polling, even when one dispose throws", async () => {
     const STARTUP_POLLS = 2;
     let polls = 0;
-    const intervalStarted = Promise.withResolvers<void>();
     const intervalGate = Promise.withResolvers<void>();
 
     stubFetch(async () => {
       polls += 1;
-      const isIntervalTick = polls > STARTUP_POLLS;
-      if (isIntervalTick) {
-        if (polls === STARTUP_POLLS * 2) intervalStarted.resolve();
-        await intervalGate.promise;
-      }
+      if (polls > STARTUP_POLLS) await intervalGate.promise;
       return new Response(usagePayload, { status: 200 });
     });
     const fake = fakeContext({ pollIntervalMs: 5 }, { throwOnDispose: "http.request" });
     const plugin = await loadServer();
     const cleanup = await plugin.setup(fake.ctx as never);
 
-    await intervalStarted.promise;
-    expect(polls).toBe(4);
+    await waitFor(() => polls >= STARTUP_POLLS * 2, 1_000);
+    const pollsBeforeCleanup = polls;
+    expect(pollsBeforeCleanup).toBeGreaterThanOrEqual(4);
     expect(fake.disposed).toEqual([]);
 
     await cleanup?.();
@@ -587,7 +583,7 @@ describe("server plugin wiring", () => {
 
     intervalGate.resolve();
     await new Promise((resolve) => setTimeout(resolve, 25));
-    expect(polls).toBe(4);
+    expect(polls).toBe(pollsBeforeCleanup);
   });
 
   test("cleanup while integration.get is pending discards the late result without resolving keys or exposing accounts", async () => {

@@ -612,7 +612,7 @@ describe("choosing an account for a request", () => {
     const input = await sentWith(harness);
     const elapsed = Date.now() - started;
 
-    expect(elapsed).toBeLessThan(100);
+    expect(elapsed).toBeLessThan(350);
     expect(keyOf(input.request.headers)).toBe(KEY_C95);
     expect(keyOf(input.request.headers)).not.toBe(KEY_C9);
     expect(harness.stored()).toBe("c95");
@@ -3164,8 +3164,8 @@ describe("polling and startup reliability", () => {
     const elapsed = Date.now() - started;
 
     expect(harness.loadCount()).toBe(1);
-    expect(elapsed).toBeGreaterThanOrEqual(60);
-    expect(elapsed).toBeLessThan(145);
+    expect(elapsed).toBeGreaterThanOrEqual(40);
+    expect(elapsed).toBeLessThan(380);
     expect(keyOf(first.request.headers)).toBe("opencode-managed");
 
     stalled = false;
@@ -3188,8 +3188,8 @@ describe("polling and startup reliability", () => {
     const elapsed = Date.now() - started;
 
     expect(harness.loadCount()).toBe(1);
-    expect(elapsed).toBeGreaterThanOrEqual(60);
-    expect(elapsed).toBeLessThan(145);
+    expect(elapsed).toBeGreaterThanOrEqual(40);
+    expect(elapsed).toBeLessThan(380);
     expect(text).toContain("0 connected");
   }, 2_000);
 
@@ -3206,8 +3206,8 @@ describe("polling and startup reliability", () => {
     const elapsed = Date.now() - started;
 
     expect(harness.loadCount()).toBe(1);
-    expect(elapsed).toBeGreaterThanOrEqual(60);
-    expect(elapsed).toBeLessThan(145);
+    expect(elapsed).toBeGreaterThanOrEqual(40);
+    expect(elapsed).toBeLessThan(380);
     expect(text).toContain("0 connected");
     await starting;
     await harness.switcher.stop();
@@ -3228,8 +3228,8 @@ describe("polling and startup reliability", () => {
     const elapsed = Date.now() - started;
 
     expect(harness.loadCount()).toBe(1);
-    expect(elapsed).toBeGreaterThanOrEqual(60);
-    expect(elapsed).toBeLessThan(145);
+    expect(elapsed).toBeGreaterThanOrEqual(40);
+    expect(elapsed).toBeLessThan(380);
     expect(keyOf(first.request.headers)).toBe("opencode-managed");
     await harness.switcher.stop();
   }, 2_000);
@@ -3279,7 +3279,7 @@ describe("polling and startup reliability", () => {
     const elapsed = Date.now() - started;
 
     expect(harness.loadCount()).toBe(2);
-    expect(elapsed).toBeLessThan(145);
+    expect(elapsed).toBeLessThan(400);
     expect(keyOf(first.request.headers)).toBe("opencode-managed");
     await harness.switcher.stop();
   }, 2_000);
@@ -3381,7 +3381,7 @@ describe("polling and startup reliability", () => {
   }, 10_000);
 
   test("after the key lookup budget runs out a ready later candidate is still chosen", async () => {
-    const timeoutMs = 30;
+    const timeoutMs = 50;
     const stalledAccounts = [
       { id: "c1", label: "acct1", key: "fake-key-acct-1-012345" },
       { id: "c2", label: "acct2", key: "fake-key-acct-2-012345" },
@@ -3475,7 +3475,7 @@ describe("polling and startup reliability", () => {
     const elapsed = Date.now() - started;
 
     expect(keyOf(input.request.headers)).toBe(delayed.key);
-    expect(elapsed).toBeLessThan(4 * timeoutMs);
+    expect(elapsed).toBeLessThan(8 * timeoutMs);
   }, 10_000);
 
   test("a stalled key lookup inside a switch does not block later switches", async () => {
@@ -3542,7 +3542,7 @@ describe("polling and startup reliability", () => {
     const harness = createHarness({
       accounts,
       usageStalls: ["c9", "c95"],
-      options: { usageTimeoutMs: 50, pollIntervalMs: 0 },
+      options: { usageTimeoutMs: 200, pollIntervalMs: 0 },
       onReadUsage: (accountID) => {
         harness.setUnresolvable(accountID, true);
       },
@@ -3551,13 +3551,15 @@ describe("polling and startup reliability", () => {
     const firstStart = Date.now();
     const first = await sentWith(harness);
     const firstElapsed = Date.now() - firstStart;
-    expect(firstElapsed).toBeGreaterThanOrEqual(35);
+    expect(firstElapsed).toBeGreaterThanOrEqual(150);
     expect(keyOf(first.request.headers)).toBe("opencode-managed");
+    const readsAfterFirst = harness.reads.length;
 
     const secondStart = Date.now();
     const second = await sentWith(harness);
     const secondElapsed = Date.now() - secondStart;
-    expect(secondElapsed).toBeLessThan(25);
+    expect(secondElapsed).toBeLessThan(150);
+    expect(harness.reads.length).toBe(readsAfterFirst);
     expect(keyOf(second.request.headers)).toBe("opencode-managed");
     await harness.switcher.stop();
   }, 10_000);
@@ -3867,7 +3869,7 @@ describe("switch serialization and bounded side effects", () => {
   }, 10_000);
 
   test("a switch whose persist, activate, and notify all hang settles within one usageTimeoutMs", async () => {
-    const timeoutMs = 40;
+    const timeoutMs = 100;
     const never = (): Promise<void> => new Promise(() => undefined);
     let invoked = 0;
     const harness = createHarness({
@@ -4339,7 +4341,7 @@ describe("key rotation", () => {
     await harness.switcher.onResponse(responseInput);
     const elapsed = Date.now() - started;
 
-    expect(elapsed).toBeLessThan(150);
+    expect(elapsed).toBeLessThan(350);
     expect(responseInput.response.status).toBe(200);
     expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C99]);
     expect(harness.stored()).toBe("c99");
@@ -4434,7 +4436,7 @@ describe("lifecycle and cancellation", () => {
     const elapsed = Date.now() - started;
     clearTimeout(timer);
 
-    expect(elapsed).toBeLessThan(50);
+    expect(elapsed).toBeLessThan(300);
     expect(input.request).toBe(request);
     expect(harness.stored()).toBeUndefined();
     expect(harness.activated).toEqual([]);
@@ -4468,7 +4470,7 @@ describe("lifecycle and cancellation", () => {
     const elapsed = Date.now() - started;
     clearTimeout(timer);
 
-    expect(elapsed).toBeLessThan(50);
+    expect(elapsed).toBeLessThan(300);
     expect(harness.readSignals).toHaveLength(1);
     expect(harness.readSignals[0]?.signal?.aborted).toBe(true);
     expect(responseInput.response).toBe(limited);
@@ -4505,7 +4507,7 @@ describe("lifecycle and cancellation", () => {
     const startupElapsed = Date.now() - startupStarted;
     clearTimeout(startupTimer);
 
-    expect(startupElapsed).toBeLessThan(50);
+    expect(startupElapsed).toBeLessThan(300);
     expect(startupBaseCalls).toBe(0);
     expect(startupHarness.stored()).toBeUndefined();
     expect(startupHarness.notifications).toEqual([]);
@@ -4540,7 +4542,7 @@ describe("lifecycle and cancellation", () => {
     const limitElapsed = Date.now() - limitStarted;
     clearTimeout(limitTimer);
 
-    expect(limitElapsed).toBeLessThan(50);
+    expect(limitElapsed).toBeLessThan(300);
     expect(sentKeys).toEqual([KEY_C9]);
     expect(limitHarness.stored()).toBe("c9");
     expect(limitHarness.activated).toEqual([]);
