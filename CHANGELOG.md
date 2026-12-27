@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- A request with many stalled credential lookups now gives up within a bounded shared wait instead of waiting `usageTimeoutMs` once per account, and a switch whose persist, activate, and notify callbacks all hang now finishes within one `usageTimeoutMs` instead of three.
 - An account label or id made only of control or ANSI characters now falls back to `account` instead of leaking raw control characters into status and switch notifications.
 - Overlapping Pi state saves now serialize the freshness check and rename, so an older write cannot replace a newer account choice.
 - A recovery path that picks the account that is already current no longer records a self-switch (`from` and `to` the same) or repeats activation and notification.

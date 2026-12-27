@@ -3307,6 +3307,59 @@ describe("polling and startup reliability", () => {
     expect(harness.switcher.listAccounts().map(({ state }) => state)).toEqual(["eligible", "eligible"]);
   }, 2_000);
 
+  test("many stalled key lookups settle within a shared budget instead of stacking per account", async () => {
+    const timeoutMs = 40;
+    const count = 20;
+    const manyAccounts = Array.from({ length: count }, (_, index) => ({
+      id: `c${index + 1}`,
+      label: `acct${String(index + 1).padStart(2, "0")}`,
+      key: `fake-key-acct-${index + 1}-012345`,
+    }));
+    const harness = createHarness({
+      accounts: manyAccounts,
+      stored: manyAccounts[0]!.id,
+      options: { usageTimeoutMs: timeoutMs, pollIntervalMs: 0 },
+      resolveKey: async () => await new Promise(() => undefined),
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const started = Date.now();
+    const input = await sentWith(harness);
+    const elapsed = Date.now() - started;
+
+    expect(keyOf(input.request.headers)).toBe("opencode-managed");
+    expect(elapsed).toBeLessThan((count / 2) * timeoutMs);
+  }, 10_000);
+
+  test("after the key lookup budget runs out a ready later candidate is still chosen", async () => {
+    const timeoutMs = 30;
+    const stalledAccounts = [
+      { id: "c1", label: "acct1", key: "fake-key-acct-1-012345" },
+      { id: "c2", label: "acct2", key: "fake-key-acct-2-012345" },
+      { id: "c3", label: "acct3", key: "fake-key-acct-3-012345" },
+      { id: "c4", label: "acct4", key: "fake-key-acct-4-012345" },
+      { id: "c5", label: "acct5", key: "fake-key-acct-5-012345" },
+    ];
+    const harness = createHarness({
+      accounts: stalledAccounts,
+      stored: "c1",
+      usage: Object.fromEntries(stalledAccounts.map((entry) => [entry.id, headroom(20, T0 + 10 * DAY)])),
+      options: { usageTimeoutMs: timeoutMs, pollIntervalMs: 0 },
+      resolveKey: async (accountID, fallback) =>
+        accountID === "c5" ? fallback() : await new Promise(() => undefined),
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const started = Date.now();
+    const input = await sentWith(harness);
+    const elapsed = Date.now() - started;
+
+    expect(keyOf(input.request.headers)).toBe("fake-key-acct-5-012345");
+    expect(elapsed).toBeLessThan(stalledAccounts.length * timeoutMs);
+  }, 10_000);
+
   test("a stalled key lookup inside a switch does not block later switches", async () => {
     let stalled = false;
     const harness = createHarness({
@@ -3693,6 +3746,41 @@ describe("switch serialization and bounded side effects", () => {
     expect(hangingNotify.stored()).toBe("c99");
     expect(hangingNotify.activated).toEqual(["c95", "c99"]);
     expect(hangingNotify.notifications).toEqual([{ label: "cooper99", reason: "cooper95 monthly limit" }]);
+  }, 10_000);
+
+  test("a switch whose persist, activate, and notify all hang settles within one usageTimeoutMs", async () => {
+    const timeoutMs = 40;
+    const never = (): Promise<void> => new Promise(() => undefined);
+    let invoked = 0;
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: exhaustedMonthly(T0 + DAY), c95: headroom(20, T0 + 10 * DAY) },
+      options: { usageTimeoutMs: timeoutMs, pollIntervalMs: 0 },
+      onSaveCurrent: () => {
+        invoked += 1;
+        return never();
+      },
+      onActivate: () => {
+        invoked += 1;
+        return never();
+      },
+      onNotify: () => {
+        invoked += 1;
+        return never();
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const started = Date.now();
+    const input = await sentWith(harness);
+    const elapsed = Date.now() - started;
+
+    expect(keyOf(input.request.headers)).toBe(KEY_C95);
+    expect(invoked).toBe(3);
+    expect(elapsed).toBeGreaterThanOrEqual(timeoutMs / 2);
+    expect(elapsed).toBeLessThan(timeoutMs * 2);
   }, 10_000);
 
   test("a short cooldown that expires while waiting on serialize() still reports the captured cause", async () => {

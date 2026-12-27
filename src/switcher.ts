@@ -302,7 +302,7 @@ export function createSwitcher(deps: SwitcherDeps) {
     );
   }
 
-  function resolveKeyBounded(accountID: string, signal?: AbortSignal): Promise<KeyOutcome> {
+  function resolveKeyBounded(accountID: string, signal?: AbortSignal, timeoutMs?: number): Promise<KeyOutcome> {
     const resolve = async (): Promise<KeyOutcome> => {
       try {
         return { ok: true, credential: await deps.resolveKey(accountID) };
@@ -310,7 +310,7 @@ export function createSwitcher(deps: SwitcherDeps) {
         return { ok: false };
       }
     };
-    return withHostDeadline<KeyOutcome>(resolve(), () => ({ ok: false }), signal);
+    return withHostDeadline<KeyOutcome>(resolve(), () => ({ ok: false }), signal, timeoutMs);
   }
 
   async function detectKeyRotations(
@@ -478,10 +478,16 @@ export function createSwitcher(deps: SwitcherDeps) {
   }
 
   /** Bounds a call into the host, which may never settle, and gives up early on a cancelled request or on stop. */
-  async function withHostDeadline<T>(promise: Promise<T>, onTimeout: () => T, signal?: AbortSignal): Promise<T> {
+  async function withHostDeadline<T>(
+    promise: Promise<T>,
+    onTimeout: () => T,
+    signal?: AbortSignal,
+    timeoutMs: number = deps.options.usageTimeoutMs,
+  ): Promise<T> {
     const linked = linkSignals(lifecycle.signal, signal);
     try {
-      return await withDeadline(promise, deps.options.usageTimeoutMs, onTimeout, linked.controller.signal);
+      const bounded = Math.max(0, Math.min(timeoutMs, deps.options.usageTimeoutMs));
+      return await withDeadline(promise, bounded, onTimeout, linked.controller.signal);
     } finally {
       linked.dispose();
     }
@@ -527,8 +533,8 @@ export function createSwitcher(deps: SwitcherDeps) {
     }
   }
 
-  function runSideEffect(work: () => Promise<void> | void): Promise<void> {
-    return withHostDeadline(ignoreFailure(work), () => undefined);
+  function runSideEffect(work: () => Promise<void> | void, timeoutMs?: number): Promise<void> {
+    return withHostDeadline(ignoreFailure(work), () => undefined, undefined, timeoutMs);
   }
 
   /** A save can outlive its deadline and land after a newer one, so a late write is followed by the current choice. */
@@ -553,11 +559,13 @@ export function createSwitcher(deps: SwitcherDeps) {
     currentLabel = account.label;
     currentReason = reason;
     lastSwitch = { from: previous, to: account.label, cause, at: deps.now() };
-    await runSideEffect(() => persistCurrent(account.id));
+    const deadline = Date.now() + deps.options.usageTimeoutMs;
+    const remaining = (): number => Math.max(0, deadline - Date.now());
+    await runSideEffect(() => persistCurrent(account.id), remaining());
     if (stopped) return;
-    await runSideEffect(() => deps.activate(account.id));
+    await runSideEffect(() => deps.activate(account.id), remaining());
     if (stopped) return;
-    await runSideEffect(() => deps.notify({ label: account.label, reason: cause }));
+    await runSideEffect(() => deps.notify({ label: account.label, reason: cause }), remaining());
   }
 
   function markInvalid(id: string | null): void {
@@ -570,8 +578,12 @@ export function createSwitcher(deps: SwitcherDeps) {
     detachLimitReads(account.id);
   }
 
-  async function keyFor(id: string, signal?: AbortSignal): Promise<UsageCredential | undefined> {
-    const resolved = await resolveKeyBounded(id, signal);
+  async function keyFor(
+    id: string,
+    signal?: AbortSignal,
+    timeoutMs?: number,
+  ): Promise<UsageCredential | undefined> {
+    const resolved = await resolveKeyBounded(id, signal, timeoutMs);
     if (!resolved.ok) return undefined;
     const account = find(id);
     const normalized = normalizeCredential(resolved.credential);
@@ -589,13 +601,42 @@ export function createSwitcher(deps: SwitcherDeps) {
     readonly credential: UsageCredential;
   }
 
+  async function probeRemainingWithKey(
+    first: Account,
+    tried: Set<string>,
+    signal: AbortSignal,
+  ): Promise<ResolvedChoice | undefined> {
+    const batch: Account[] = [first];
+    for (;;) {
+      if (stopped || signal.aborted) return undefined;
+      const next = pickNext(accounts, deps.now(), tried);
+      if (next === undefined) break;
+      tried.add(next.id);
+      batch.push(next);
+    }
+    const outcomes = await Promise.all(
+      batch.map(async (account) => ({
+        account,
+        credential: await keyFor(account.id, signal, 0),
+      })),
+    );
+    if (stopped || signal.aborted) return undefined;
+    for (const outcome of outcomes) {
+      if (outcome.credential !== undefined) return { account: outcome.account, credential: outcome.credential };
+    }
+    return undefined;
+  }
+
   async function pickWithKey(tried: Set<string>, signal: AbortSignal): Promise<ResolvedChoice | undefined> {
+    const deadline = Date.now() + deps.options.usageTimeoutMs;
     for (;;) {
       if (stopped || signal.aborted) return undefined;
       const candidate = pickNext(accounts, deps.now(), tried);
       if (candidate === undefined) return undefined;
       tried.add(candidate.id);
-      const credential = await keyFor(candidate.id, signal);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return await probeRemainingWithKey(candidate, tried, signal);
+      const credential = await keyFor(candidate.id, signal, remaining);
       if (credential !== undefined) return { account: candidate, credential };
     }
   }
