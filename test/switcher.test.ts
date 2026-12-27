@@ -1896,6 +1896,96 @@ describe("limits inside the response hook", () => {
     expect(text).toContain("cooper99 (current) - eligible");
   });
 
+  test("onResponse blames an unavailable current account instead of the limited in-flight account", async () => {
+    const harness = createHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: headroom(20, T0 + 3 * DAY),
+        c95: headroom(20, T0 + 5 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+      options: { pollIntervalMs: 0 },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+    const requestInput = await sentWith(harness);
+    expect(keyOf(requestInput.request.headers)).toBe(KEY_C9);
+
+    await harness.switcher.status("cooper95");
+    expect(harness.stored()).toBe("c95");
+    harness.notifications.length = 0;
+    harness.setResolveThrowsFor("c95", true);
+    harness.setUsage("c9", exhaustedMonthly(T0 + 3 * DAY));
+
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C99]);
+    expect(harness.stored()).toBe("c99");
+    expect(harness.notifications).toEqual([{ label: "cooper99", reason: "cooper95 key unavailable" }]);
+    expect(harness.switcher.listAccounts().find(({ id }) => id === "c95")?.state).toBe("eligible");
+  });
+
+  test("a 401 without prior onRequest invalidates current and retries, while a 429 for an unowned host key leaves accounts untouched", async () => {
+    const unauthorized = createHarness({
+      accounts,
+      stored: "c9",
+      usage: { c9: headroom(20, T0 + 3 * DAY), c95: headroom(20, T0 + 5 * DAY) },
+      options: { pollIntervalMs: 0 },
+    });
+    await unauthorized.switcher.init();
+    await unauthorized.switcher.refresh();
+
+    const unauthorizedInput = {
+      model: provider,
+      request: jsonRequest(),
+      response: new Response("unauthorized", { status: 401 }),
+    };
+    await unauthorized.switcher.onResponse(unauthorizedInput);
+
+    expect(unauthorizedInput.response.status).toBe(200);
+    expect(unauthorized.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+    expect(unauthorized.stored()).toBe("c95");
+    expect(unauthorized.activated).toEqual(["c95"]);
+    expect(unauthorized.notifications).toEqual([{ label: "cooper95", reason: "cooper9 invalid key" }]);
+    expect(unauthorized.switcher.listAccounts().find(({ id }) => id === "c9")?.state).toBe("invalid key");
+
+    const unowned = createHarness({
+      accounts: [accounts[1]!],
+      stored: "c95",
+      usage: { c95: headroom(20, T0 + 5 * DAY) },
+      options: { pollIntervalMs: 0 },
+    });
+    await unowned.switcher.init();
+    await unowned.switcher.refresh();
+    const hostRequest = new Request("https://opencode.ai/zen/go/v1/messages", {
+      method: "POST",
+      headers: { authorization: "Bearer fake-key-unlisted-000000" },
+      body: "{}",
+    });
+    const hostInput = { model: provider, request: hostRequest };
+    unowned.setResolveThrowsFor("c95", true);
+    await unowned.switcher.onRequest(hostInput);
+    expect(hostInput.request).toBe(hostRequest);
+    unowned.setResolveThrowsFor("c95", false);
+
+    const limitedInput = { ...hostInput, response: new Response("rate limited", { status: 429 }) };
+    await unowned.switcher.onResponse(limitedInput);
+
+    expect(limitedInput.response.status).toBe(200);
+    expect(unowned.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+    expect(unowned.stored()).toBe("c95");
+    expect(unowned.activated).toEqual([]);
+    expect(unowned.notifications).toEqual([]);
+    expect(unowned.switcher.listAccounts()).toEqual([{ id: "c95", label: "cooper95", state: "eligible" }]);
+  });
+
   test("a response without prior onRequest does not retry the failed account when fallbackCooldownMs is 0", async () => {
     const harness = createHarness({
       accounts,
@@ -3727,6 +3817,40 @@ describe("key rotation", () => {
 
     expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
     expect(stateOfC9()).toBe("usage unknown");
+  });
+
+  test("a limit whose keyFor fails after the request key rotated switches with cause limit without cooling down", async () => {
+    const rotatedKey = "fake-key-cooper9-rotated-abcdef";
+    const harness = createHarness({
+      accounts,
+      stored: "c9",
+      usage: {
+        c9: headroom(20, T0 + 2 * DAY),
+        c95: headroom(20, T0 + 5 * DAY),
+      },
+      options: { pollIntervalMs: 0 },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+    const requestInput = await sentWith(harness);
+    expect(keyOf(requestInput.request.headers)).toBe(KEY_C9);
+
+    harness.setKey("c9", rotatedKey);
+    await harness.switcher.refresh();
+    harness.setResolveThrowsFor("c9", true);
+
+    const responseInput = {
+      model: provider,
+      request: requestInput.request,
+      response: new Response("rate limited", { status: 429 }),
+    };
+    await harness.switcher.onResponse(responseInput);
+
+    expect(responseInput.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual([KEY_C95]);
+    expect(harness.stored()).toBe("c95");
+    expect(harness.notifications).toEqual([{ label: "cooper95", reason: "limit" }]);
+    expect(harness.switcher.listAccounts().find(({ id }) => id === "c9")?.state).toBe("eligible");
   });
 
   test("a key rotated during a limit's usage read is not judged by that read", async () => {

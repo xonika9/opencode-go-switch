@@ -590,6 +590,55 @@ describe("server plugin wiring", () => {
     expect(polls).toBe(4);
   });
 
+  test("cleanup while integration.get is pending discards the late result without resolving keys or exposing accounts", async () => {
+    const gate = Promise.withResolvers<void>();
+    let started = false;
+    let resolveCalls = 0;
+    const connections = [
+      { type: "credential", id: "c9", label: "cooper9", method: "key" },
+      { type: "credential", id: "c95", label: "cooper95", method: "key" },
+    ];
+    const fake = fakeContext(
+      { pollIntervalMs: 0 },
+      {
+        connections: async () => {
+          started = true;
+          await gate.promise;
+          return connections;
+        },
+        resolve: async (connection) => {
+          resolveCalls += 1;
+          return { type: "key", key: connection.id === "c9" ? KEY_NINE : KEY_NINETY_FIVE };
+        },
+      },
+    );
+    const plugin = await loadServer();
+    const cleanup = await plugin.setup(fake.ctx as never);
+    await waitFor(() => started, 1_000);
+    expect(fake.integrationGets).toHaveLength(1);
+
+    await cleanup?.();
+    gate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(fake.integrationGets).toHaveLength(1);
+    expect(resolveCalls).toBe(0);
+    expect(fake.activated).toEqual([]);
+    expect(fake.events).toEqual([]);
+    expect(fake.storage.size).toBe(0);
+
+    const toolText = (await fake.tool().execute({}, {})).content ?? "";
+    expect(toolText).toContain("No OpenCode Go keys are connected");
+    expect(toolText).not.toContain("cooper9");
+    expect(toolText).not.toContain("cooper95");
+
+    const request = requestInput();
+    await fake.hooks.find((hook) => hook.name === "http.request")?.run(request);
+    expect(request.request.headers.get("authorization")).toBe("Bearer managed");
+    expect(resolveCalls).toBe(0);
+    expect(fake.activated).toEqual([]);
+  });
+
   test("sentinel keys injected into thrown dependency errors never leak into tool output, refusals, RPC, or storage", async () => {
     const sentinelNine = "sentinel-secret-key-plugin-alpha-999";
     const sentinelNinetyFive = "sentinel-secret-key-plugin-beta-888";

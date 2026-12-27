@@ -164,4 +164,31 @@ describe("createSwitchingFetch", () => {
     await expect(switchingFetch("https://example.test/v1/messages")).rejects.toBe(failure);
     expect(responseHookCalled).toBe(false);
   });
+
+  test("rejects an already-aborted Request or signal without calling onRequest or base", async () => {
+    let onRequestCalls = 0;
+    let baseCalls = 0;
+    const switcher = fakeSwitcher({
+      onRequest: async () => {
+        onRequestCalls += 1;
+      },
+    });
+    const base = async (): Promise<Response> => {
+      baseCalls += 1;
+      return new Response("ok", { status: 200 });
+    };
+    const switchingFetch = createSwitchingFetch(switcher, "opencode-go", base);
+    const controller = new AbortController();
+    const reason = new DOMException("aborted before send", "AbortError");
+    controller.abort(reason);
+
+    const abortedRequest = new Request("https://example.test/v1/messages", { signal: controller.signal });
+    await expect(switchingFetch(abortedRequest)).rejects.toBe(reason);
+    await expect(
+      switchingFetch("https://example.test/v1/messages", { signal: controller.signal }),
+    ).rejects.toBe(reason);
+
+    expect(onRequestCalls).toBe(0);
+    expect(baseCalls).toBe(0);
+  });
 });

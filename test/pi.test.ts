@@ -1214,6 +1214,23 @@ describe("provider registration", () => {
     expect(registry.getProvider("opencode-go-3")).toBeUndefined();
   });
 
+  test("a foreign provider replacing an owned slot is left untouched and the next load drops that slot", async () => {
+    const { registry } = await createRuntime(BOTH);
+    const accounts = createPiAccounts(registry);
+    expect((await accounts.load()).map(({ id }) => id)).toEqual([GO, SECOND]);
+    const owned = registry.getProvider(SECOND);
+    if (owned === undefined) throw new Error("expected an owned slot provider");
+    const foreign: Provider = { ...owned, name: "Foreign Provider" };
+    registry.registerProvider(foreign);
+
+    expect((await accounts.load()).map(({ id }) => id)).toEqual([GO]);
+    expect(registry.getRegisteredNativeProvider(SECOND)).toBe(foreign);
+    expect(registry.getProvider(SECOND)).toBe(foreign);
+
+    accounts.dispose();
+    expect(registry.getProvider(SECOND)).toBe(foreign);
+  });
+
   test("steps aside when another extension registers a native provider", async () => {
     fakeGo(new Set());
     const { registry } = await createRuntime(BOTH);
