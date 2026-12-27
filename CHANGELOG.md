@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+### Fixed
+
+- An account label or id made only of control or ANSI characters now falls back to `account` instead of leaking raw control characters into status and switch notifications.
+- Overlapping Pi state saves now serialize the freshness check and rename, so an older write cannot replace a newer account choice.
+
 ## 26.12.2501 - 2026-12-25
 
 ### Fixed

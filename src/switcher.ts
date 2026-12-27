@@ -110,7 +110,8 @@ function normalizeCredential(credential: UsageCredential | undefined): UsageCred
 
 function accountLabel(info: AccountInfo): string {
   const label = sanitizeLabel(info.label);
-  return label === "" ? sanitizeLabel(info.id) || info.id : label;
+  if (label !== "") return label;
+  return sanitizeLabel(info.id) || "account";
 }
 
 function requestKey(headers: Headers): string | undefined {

@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -35,7 +37,12 @@ jobs:
         run: |
           node --input-type=module -e '
             import { execFileSync } from "node:child_process";
-            import { readdirSync } from "node:fs";
+            import { readdirSync, readFileSync } from "node:fs";
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            const lifecycle = ["preinstall", "install", "postinstall", "prepare"].filter((name) =>
+              Object.prototype.hasOwnProperty.call(pkg.scripts ?? {}, name),
+            );
+            if (lifecycle.length > 0) throw new Error(`install-lifecycle scripts are not allowed: ${lifecycle.join(", ")}`);
             const out = execFileSync("npm", ["pack", "--dry-run", "--json"], { encoding: "utf8" });
             const [pack] = JSON.parse(out);
             const built = readdirSync("dist", { recursive: true, withFileTypes: true })

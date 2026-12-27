@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { basename, extname, resolve } from "node:path";
+import { basename, extname, join, relative, resolve } from "node:path";
 import ts from "typescript";
 import { VERSION } from "../src/defaults.js";
 
@@ -91,7 +91,7 @@ function extractModuleSpecifiers(filePath: string): string[] {
         specifiers.push(text ?? "<dynamic-import>");
       } else if (ts.isIdentifier(node.expression) && node.expression.text === "require") {
         const text = stringLiteralText(firstArg);
-        if (text !== null) specifiers.push(text);
+        specifiers.push(text ?? "<dynamic-require>");
       }
     }
     ts.forEachChild(node, visit);
@@ -101,11 +101,18 @@ function extractModuleSpecifiers(filePath: string): string[] {
   return specifiers;
 }
 
-function listModuleFiles(dir: string, extension: ".ts" | ".js"): string[] {
+function listModuleFiles(rootDir: string, extension: ".ts" | ".js", dir = rootDir): string[] {
   if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((entry) => entry.endsWith(extension) && !entry.endsWith(".d.ts"))
-    .sort();
+  const files: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...listModuleFiles(rootDir, extension, fullPath));
+    } else if (entry.isFile() && entry.name.endsWith(extension) && !entry.name.endsWith(".d.ts")) {
+      files.push(relative(rootDir, fullPath));
+    }
+  }
+  return files.sort();
 }
 
 function collectExportTargets(value: unknown, targets: string[] = []): string[] {
@@ -161,7 +168,8 @@ function collectViolations(
     for (const file of listModuleFiles(dir, ext)) {
       if (!modules.has(moduleNameFromFile(file))) continue;
       for (const specifier of extractModuleSpecifiers(resolve(dir, file))) {
-        if (isViolation(specifier, relativeModuleName(specifier))) {
+        const nonLiteral = specifier === "<dynamic-import>" || specifier === "<dynamic-require>";
+        if (nonLiteral || isViolation(specifier, relativeModuleName(specifier))) {
           violations.push(`${label}/${file} -> ${specifier}`);
         }
       }

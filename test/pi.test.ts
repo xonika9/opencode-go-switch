@@ -353,6 +353,82 @@ describe("requests", () => {
     expect(JSON.parse(await readFile(join(agentDir, "opencode-go-switch.json"), "utf8"))).toEqual({ current: SECOND });
   });
 
+  test("overlapping in-process saves cannot reorder renames so an older choice wins", async () => {
+    fakeGo(new Set());
+    const slow = await startedWith(BOTH);
+    const fast = await startedWith(BOTH);
+    const real = { ...fsPromises };
+    const firstRenameStarted = Promise.withResolvers<void>();
+    const releaseFirstRename = Promise.withResolvers<void>();
+    const secondWriteDone = Promise.withResolvers<void>();
+    const secondRenameDone = Promise.withResolvers<void>();
+    let writes = 0;
+    let renames = 0;
+    await mock.module("node:fs/promises", () => ({
+      ...real,
+      writeFile: async (...args: Parameters<typeof writeFile>) => {
+        await real.writeFile(...args);
+        writes += 1;
+        if (writes === 2) secondWriteDone.resolve();
+      },
+      rename: async (...args: Parameters<typeof fsPromises.rename>) => {
+        renames += 1;
+        const index = renames;
+        if (index === 1) {
+          firstRenameStarted.resolve();
+          await releaseFirstRename.promise;
+        }
+        const result = await real.rename(...args);
+        if (index === 2) secondRenameDone.resolve();
+        return result;
+      },
+    }));
+    try {
+      const older = slow.command("one");
+      await firstRenameStarted.promise;
+      const newer = fast.command("two");
+      await secondWriteDone.promise;
+      await Promise.race([
+        secondRenameDone.promise,
+        new Promise((resolve) => setTimeout(resolve, 50)),
+      ]);
+      releaseFirstRename.resolve();
+      await Promise.all([older, newer]);
+    } finally {
+      releaseFirstRename.resolve();
+      await mock.module("node:fs/promises", () => real);
+    }
+
+    expect(await readdir(agentDir)).toEqual(["opencode-go-switch.json"]);
+    expect(JSON.parse(await readFile(join(agentDir, "opencode-go-switch.json"), "utf8"))).toEqual({ current: SECOND });
+  });
+
+  test("a rejected save does not wedge later saves in the queue", async () => {
+    fakeGo(new Set());
+    const real = { ...fsPromises };
+    let failNext = true;
+    await mock.module("node:fs/promises", () => ({
+      ...real,
+      rename: async (...args: Parameters<typeof fsPromises.rename>) => {
+        if (failNext) {
+          failNext = false;
+          throw new Error("rename exploded");
+        }
+        return real.rename(...args);
+      },
+    }));
+    try {
+      const { command } = await startedWith(BOTH);
+      await command("one");
+      await command("two");
+    } finally {
+      await mock.module("node:fs/promises", () => real);
+    }
+
+    expect(await readdir(agentDir)).toEqual(["opencode-go-switch.json"]);
+    expect(JSON.parse(await readFile(join(agentDir, "opencode-go-switch.json"), "utf8"))).toEqual({ current: SECOND });
+  });
+
   test("aborting a request during a stalled limit usage read aborts promptly without switching accounts", async () => {
     const sent: Sent[] = [];
     const usageSignals: AbortSignal[] = [];

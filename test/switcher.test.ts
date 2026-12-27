@@ -2659,6 +2659,27 @@ describe("status text", () => {
     expect(text).not.toContain("\t");
     expect(harness.notifications).toEqual([{ label: "cooper 9", reason: "startup: earliest monthly reset" }]);
   });
+
+  test("falls back to a safe label when both account label and id sanitize to empty", async () => {
+    const dirtyID = "\x1b[31m\x07\n\t\x1b[0m";
+    const dirtyLabel = "\x1b[32m \x00\x1b[0m";
+    const harness = createHarness({
+      accounts: [
+        { id: dirtyID, label: dirtyLabel, key: KEY_C9 },
+        { id: "c95", label: "cooper95", key: KEY_C95 },
+      ],
+      usage: { [dirtyID]: headroom(10, T0 + 2 * DAY), c95: headroom(10, T0 + 5 * DAY) },
+    });
+    await harness.switcher.init();
+    await sentWith(harness);
+
+    const text = await harness.switcher.status();
+    expect(text).toContain("current: account - startup: earliest monthly reset");
+    expect(text).toContain("account (current) - eligible");
+    expect(text).not.toContain("\x1b");
+    expect(text.replace(/\n/g, "")).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+    expect(harness.notifications).toEqual([{ label: "account", reason: "startup: earliest monthly reset" }]);
+  });
 });
 
 describe("hook safety", () => {

@@ -55,10 +55,17 @@ async function loadCurrent(): Promise<string | undefined> {
 }
 
 let saveGeneration = 0;
+let saveQueue: Promise<void> = Promise.resolve();
+
+function enqueueSave(work: () => Promise<void>): Promise<void> {
+  const run = saveQueue.then(work, work);
+  saveQueue = run.catch(() => undefined);
+  return run;
+}
 
 /**
- * Replaces the file in one step, because several Pi processes may write it. A write overtaken by a newer
- * one is dropped before the rename, so a slow save cannot bring back an older choice.
+ * Replaces the file in one step, because several Pi processes may write it. The freshness check and
+ * rename are serialized in-process, so an overtaken or reordered save cannot bring back an older choice.
  */
 async function saveCurrent(accountID: string): Promise<void> {
   const generation = ++saveGeneration;
@@ -66,12 +73,15 @@ async function saveCurrent(accountID: string): Promise<void> {
   const temporary = `${target}.${randomUUID()}.tmp`;
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
   try {
+    if (generation !== saveGeneration) return;
     await writeFile(temporary, `${JSON.stringify({ current: accountID })}\n`, { mode: 0o600, flag: "wx" });
-    if (generation !== saveGeneration) {
-      await rm(temporary, { force: true });
-      return;
-    }
-    await rename(temporary, target);
+    await enqueueSave(async () => {
+      if (generation !== saveGeneration) {
+        await rm(temporary, { force: true });
+        return;
+      }
+      await rename(temporary, target);
+    });
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => undefined);
     throw error;
