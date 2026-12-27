@@ -547,6 +547,16 @@ export function createSwitcher(deps: SwitcherDeps) {
     }
   }
 
+  /** A slow host activation can return after a newer switch, so put the host back on the current choice. */
+  async function activateCurrent(id: string): Promise<void> {
+    let activated = id;
+    for (;;) {
+      await ignoreFailure(() => deps.activate(activated));
+      if (stopped || current === null || current === activated) return;
+      activated = current;
+    }
+  }
+
   async function switchTo(account: Account, reason: string, cause: string): Promise<void> {
     if (stopped) return;
     if (account.id === current) {
@@ -555,17 +565,17 @@ export function createSwitcher(deps: SwitcherDeps) {
       return;
     }
     const previous = currentAccount()?.label ?? currentLabel;
-    current = account.id;
-    currentLabel = account.label;
+    const id = account.id;
+    const label = account.label;
+    current = id;
+    currentLabel = label;
     currentReason = reason;
-    lastSwitch = { from: previous, to: account.label, cause, at: deps.now() };
-    const deadline = Date.now() + deps.options.usageTimeoutMs;
-    const remaining = (): number => Math.max(0, deadline - Date.now());
-    await runSideEffect(() => persistCurrent(account.id), remaining());
-    if (stopped) return;
-    await runSideEffect(() => deps.activate(account.id), remaining());
-    if (stopped) return;
-    await runSideEffect(() => deps.notify({ label: account.label, reason: cause }), remaining());
+    lastSwitch = { from: previous, to: label, cause, at: deps.now() };
+    await Promise.all([
+      runSideEffect(() => persistCurrent(id)),
+      runSideEffect(() => activateCurrent(id)),
+      runSideEffect(() => deps.notify({ label, reason: cause })),
+    ]);
   }
 
   function markInvalid(id: string | null): void {
@@ -607,24 +617,32 @@ export function createSwitcher(deps: SwitcherDeps) {
     signal: AbortSignal,
   ): Promise<ResolvedChoice | undefined> {
     const batch: Account[] = [first];
+    const considered = new Set(tried);
+    considered.add(first.id);
     for (;;) {
       if (stopped || signal.aborted) return undefined;
-      const next = pickNext(accounts, deps.now(), tried);
+      const next = pickNext(accounts, deps.now(), considered);
       if (next === undefined) break;
-      tried.add(next.id);
+      considered.add(next.id);
       batch.push(next);
     }
     const outcomes = await Promise.all(
       batch.map(async (account) => ({
         account,
-        credential: await keyFor(account.id, signal, 0),
+        credential: await keyFor(account.id, signal, deps.options.usageTimeoutMs),
       })),
     );
     if (stopped || signal.aborted) return undefined;
+    let chosen: ResolvedChoice | undefined;
     for (const outcome of outcomes) {
-      if (outcome.credential !== undefined) return { account: outcome.account, credential: outcome.credential };
+      if (outcome.credential === undefined) {
+        tried.add(outcome.account.id);
+      } else if (chosen === undefined) {
+        tried.add(outcome.account.id);
+        chosen = { account: outcome.account, credential: outcome.credential };
+      }
     }
-    return undefined;
+    return chosen;
   }
 
   async function pickWithKey(tried: Set<string>, signal: AbortSignal): Promise<ResolvedChoice | undefined> {
@@ -1015,10 +1033,15 @@ export function createSwitcher(deps: SwitcherDeps) {
     },
 
     async status(label?: string): Promise<string> {
+      const wasBooted = booted;
       const beforeSyncEpoch = syncEpoch;
       await api.init();
-      const bootAttemptedSync = syncEpoch !== beforeSyncEpoch;
-      const synced = bootAttemptedSync ? booted : await syncAccountsBounded();
+      const synced =
+        !wasBooted && !booted
+          ? false
+          : syncEpoch !== beforeSyncEpoch
+            ? booted
+            : await syncAccountsBounded();
       await detectKeyRotations();
       await refreshIfStale(synced);
 
@@ -1224,11 +1247,10 @@ export function createSwitcher(deps: SwitcherDeps) {
         if (!input.decision.retry) return;
         const delay = Math.max(0, Number.isFinite(input.decision.delay) ? input.decision.delay : 0);
         if (!accounts.every((account) => confirmedOut(account, deps.now() + delay))) return;
-        await detectKeyRotations();
-        if (stopped) return;
-        if (!accounts.every((account) => confirmedOut(account, deps.now() + delay))) return;
         const synced = await syncAccountsBounded();
         if (stopped || !synced || accounts.length === 0) return;
+        await detectKeyRotations();
+        if (stopped) return;
         if (accounts.every((account) => confirmedOut(account, deps.now() + delay))) {
           input.decision = { retry: false };
         }

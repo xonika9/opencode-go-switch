@@ -899,6 +899,25 @@ describe("accounts", () => {
     accounts.dispose();
   });
 
+  test("a non-string apiKey in an extra slot resolves as missing instead of leaving the slot selectable", async () => {
+    fakeGo(new Set());
+    const odd = {
+      type: "api_key",
+      key: 123,
+      env: { OPENCODE_GO_LABEL: "odd" },
+    } as unknown as ApiKeyCredential;
+    const runtime = await createRuntime({ [GO]: credential(KEY_ONE, "one"), [SECOND]: odd });
+    const extension = loadExtension(runtime.registry);
+    await extension.start();
+
+    expect(await runtime.registry.getProviderAuth(SECOND)).toBeUndefined();
+    const text = await extension.command();
+    expect(text).toContain("OpenCode Go accounts (1 connected)");
+    expect(text).not.toContain("usage unknown");
+    expect(text).not.toContain("odd");
+    expect(await extension.tool({ select: "odd" })).toContain("Refused");
+  });
+
   test("marks whitespace-only and newline-containing Pi keys invalid and fails over to the next valid account", async () => {
     const sent = fakeGo(new Set());
     const { registry, command } = await startedWith({

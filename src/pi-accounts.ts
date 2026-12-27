@@ -54,14 +54,16 @@ function createSlot(id: string, number: number): Provider {
     auth: {
       apiKey: withNamedLogin({
         name: "OpenCode Go API key",
-        resolve: async ({ credential }) =>
-          !credential?.key?.trim()
-            ? undefined
-            : {
-                auth: { apiKey: credential.key },
-                ...(credential.env === undefined ? {} : { env: credential.env }),
-                source: "stored credential",
-              },
+        resolve: async ({ credential }) => {
+          if (credential === undefined) return undefined;
+          const key = credential.key;
+          if (typeof key !== "string" || key.trim() === "") return undefined;
+          return {
+            auth: { apiKey: key },
+            ...(credential.env === undefined ? {} : { env: credential.env }),
+            source: "stored credential",
+          };
+        },
       }),
     },
     getModels: () => [],

@@ -1286,6 +1286,34 @@ describe("limits inside the response hook", () => {
     expect(keptOnFailure.decision).toEqual({ retry: true, delay: 1_000 });
   }, 2_000);
 
+  test("onRetry syncs accounts before checking key rotations so a re-enabled rotated account keeps the retry", async () => {
+    const rotatedKey = "fake-key-cooper95-rotated-100005";
+    const harness = createHarness({
+      accounts: [allAccounts[1]!],
+      stored: "c95",
+      usage: { c95: headroom(20, T0 + 10 * DAY) },
+      options: { pollIntervalMs: 0 },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const input = await sentWith(harness);
+    await harness.switcher.onResponse({ ...input, response: new Response("unauthorized", { status: 401 }) });
+    expect(harness.switcher.listAccounts().find(({ id }) => id === "c95")?.state).toBe("invalid key");
+
+    harness.setDisabled("c95", true);
+    await harness.switcher.refresh();
+    expect(harness.switcher.listAccounts().find(({ id }) => id === "c95")?.state).toBe("disabled");
+
+    harness.setKey("c95", rotatedKey);
+    harness.setDisabled("c95", false);
+    const retry: RetryInput = { error: { status: 429 }, attempt: 1, decision: { retry: true, delay: 10 } };
+    await harness.switcher.onRetry(retry);
+
+    expect(retry.decision).toEqual({ retry: true, delay: 10 });
+    expect(harness.switcher.listAccounts().find(({ id }) => id === "c95")?.state).toBe("usage unknown");
+  }, 2_000);
+
   test("a limit's background refresh reads the other accounts without re-polling the account just checked", async () => {
     const exhausted = createHarness({
       accounts,
@@ -3165,6 +3193,26 @@ describe("polling and startup reliability", () => {
     expect(text).toContain("0 connected");
   }, 2_000);
 
+  test("status joining an in-flight start() boot does not issue a second hanging account load", async () => {
+    const harness = createHarness({
+      accounts,
+      options: { usageTimeoutMs: 80, pollIntervalMs: 0 },
+      loadAccounts: async () => await never(),
+    });
+
+    const starting = harness.switcher.start();
+    const started = Date.now();
+    const text = await harness.switcher.status();
+    const elapsed = Date.now() - started;
+
+    expect(harness.loadCount()).toBe(1);
+    expect(elapsed).toBeGreaterThanOrEqual(60);
+    expect(elapsed).toBeLessThan(145);
+    expect(text).toContain("0 connected");
+    await starting;
+    await harness.switcher.stop();
+  }, 2_000);
+
   test("start() plus a concurrent onRequest during a hanging loadAccounts issues only one loadAccounts call", async () => {
     const harness = createHarness({
       accounts,
@@ -3358,6 +3406,76 @@ describe("polling and startup reliability", () => {
 
     expect(keyOf(input.request.headers)).toBe("fake-key-acct-5-012345");
     expect(elapsed).toBeLessThan(stalledAccounts.length * timeoutMs);
+  }, 10_000);
+
+  test("a parallel key probe leaves unchosen healthy accounts available for a later 401 retry", async () => {
+    const probeAccounts = [
+      { id: "c9", label: "cooper9", key: "fake-key-cooper9-9f8e7d" },
+      { id: "c95", label: "cooper95", key: "fake-key-cooper95-1a2b3c" },
+      { id: "c98", label: "cooper98", key: "fake-key-cooper98-2b3c4d" },
+      { id: "c99", label: "cooper99", key: "fake-key-cooper99-4d5e6f" },
+    ];
+    const harness = createHarness({
+      accounts: probeAccounts,
+      stored: "c9",
+      usage: {
+        c9: exhaustedMonthly(T0 + 4 * DAY),
+        c95: headroom(20, T0 + 10 * DAY),
+        c98: headroom(20, T0 + 10 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+      options: { usageTimeoutMs: 30, pollIntervalMs: 0 },
+      resolveKey: async (accountID, fallback) => (accountID === "c95" ? await never() : fallback()),
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const input = await sentWith(harness);
+    expect(keyOf(input.request.headers)).toBe("fake-key-cooper98-2b3c4d");
+
+    const rejected = { ...input, response: new Response("unauthorized", { status: 401 }) };
+    await harness.switcher.onResponse(rejected);
+
+    expect(rejected.response.status).toBe(200);
+    expect(harness.sent.map((entry) => entry.key)).toEqual(["fake-key-cooper99-4d5e6f"]);
+    expect(harness.stored()).toBe("c99");
+  }, 2_000);
+
+  test("after a stalled first key lookup remaining candidates get one parallel bounded probe", async () => {
+    const timeoutMs = 50;
+    const count = 20;
+    const manyAccounts = Array.from({ length: count }, (_, index) => ({
+      id: `c${index + 1}`,
+      label: `acct${String(index + 1).padStart(2, "0")}`,
+      key: `fake-key-acct-${index + 1}-012345`,
+    }));
+    const delayed = manyAccounts[count - 1]!;
+    const harness = createHarness({
+      accounts: manyAccounts,
+      stored: manyAccounts[0]!.id,
+      usage: {
+        [manyAccounts[0]!.id]: exhaustedMonthly(T0 + 4 * DAY),
+        ...Object.fromEntries(manyAccounts.slice(1).map((entry) => [entry.id, headroom(20, T0 + 10 * DAY)])),
+      },
+      options: { usageTimeoutMs: timeoutMs, pollIntervalMs: 0 },
+      resolveKey: async (accountID, fallback) => {
+        if (accountID === delayed.id) {
+          await new Promise((resolve) => setTimeout(resolve, 12));
+          return fallback();
+        }
+        if (accountID === manyAccounts[0]!.id) return fallback();
+        return await never();
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const started = Date.now();
+    const input = await sentWith(harness);
+    const elapsed = Date.now() - started;
+
+    expect(keyOf(input.request.headers)).toBe(delayed.key);
+    expect(elapsed).toBeLessThan(4 * timeoutMs);
   }, 10_000);
 
   test("a stalled key lookup inside a switch does not block later switches", async () => {
@@ -3782,6 +3900,74 @@ describe("switch serialization and bounded side effects", () => {
     expect(elapsed).toBeGreaterThanOrEqual(timeoutMs / 2);
     expect(elapsed).toBeLessThan(timeoutMs * 2);
   }, 10_000);
+
+  test("a slow save of the previous account does not starve its activation of the shared timeout", async () => {
+    const timeoutMs = 40;
+    const harness = createHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: exhaustedMonthly(T0 + DAY),
+        c95: headroom(20, T0 + 10 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+      options: { usageTimeoutMs: timeoutMs, pollIntervalMs: 0 },
+      onSaveCurrent: async (accountID) => {
+        if (accountID === "c95") await new Promise((resolve) => setTimeout(resolve, 60));
+      },
+      onActivate: async (accountID) => {
+        if (accountID === "c95") await new Promise((resolve) => setTimeout(resolve, 25));
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const input = await sentWith(harness);
+    expect(keyOf(input.request.headers)).toBe(KEY_C95);
+
+    const rejected = { ...input, response: new Response("unauthorized", { status: 401 }) };
+    await harness.switcher.onResponse(rejected);
+    await waitFor(() => harness.saved.length >= 3);
+    await waitFor(() => harness.activated.includes("c95"));
+
+    expect(rejected.response.status).toBe(200);
+    expect(harness.activated).toEqual(["c95", "c99"]);
+    expect(harness.activated.at(-1)).toBe("c99");
+  }, 2_000);
+
+  test("an activation that finishes after a newer switch re-activates the current account", async () => {
+    const timeoutMs = 50;
+    const releaseC95Activation = Promise.withResolvers<void>();
+    const harness = createHarness({
+      accounts: allAccounts,
+      stored: "c9",
+      usage: {
+        c9: exhaustedMonthly(T0 + DAY),
+        c95: headroom(20, T0 + 10 * DAY),
+        c99: headroom(20, T0 + 10 * DAY),
+      },
+      options: { usageTimeoutMs: timeoutMs, pollIntervalMs: 0 },
+      onActivate: async (accountID) => {
+        if (accountID === "c95") await releaseC95Activation.promise;
+      },
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const input = await sentWith(harness);
+    expect(keyOf(input.request.headers)).toBe(KEY_C95);
+
+    const rejected = { ...input, response: new Response("unauthorized", { status: 401 }) };
+    await harness.switcher.onResponse(rejected);
+    expect(rejected.response.status).toBe(200);
+    expect(harness.activated).toEqual(["c99"]);
+
+    releaseC95Activation.resolve();
+    await waitFor(() => harness.activated.length >= 3);
+
+    expect(harness.activated).toEqual(["c99", "c95", "c99"]);
+    expect(harness.activated.at(-1)).toBe("c99");
+  }, 2_000);
 
   test("a short cooldown that expires while waiting on serialize() still reports the captured cause", async () => {
     const c9SaveStarted = Promise.withResolvers<void>();
