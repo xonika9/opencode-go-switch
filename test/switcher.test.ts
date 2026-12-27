@@ -3266,10 +3266,10 @@ describe("polling and startup reliability", () => {
     let loads = 0;
     const harness = createHarness({
       accounts,
-      options: { usageTimeoutMs: 100, pollIntervalMs: 0 },
+      options: { usageTimeoutMs: 300, pollIntervalMs: 0 },
       loadAccounts: async () => {
         if (++loads > 1) return await never();
-        await new Promise((resolve) => setTimeout(resolve, 60));
+        await new Promise((resolve) => setTimeout(resolve, 180));
         throw new Error("account store unavailable");
       },
     });
@@ -3279,7 +3279,8 @@ describe("polling and startup reliability", () => {
     const elapsed = Date.now() - started;
 
     expect(harness.loadCount()).toBe(2);
-    expect(elapsed).toBeLessThan(400);
+    expect(elapsed).toBeGreaterThanOrEqual(250);
+    expect(elapsed).toBeLessThan(440);
     expect(keyOf(first.request.headers)).toBe("opencode-managed");
     await harness.switcher.stop();
   }, 2_000);
