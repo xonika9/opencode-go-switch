@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- An account label that accidentally contains the account's API key (8+ characters) is now redacted to the account id (or `account`) in status output, switch history, and notifications once the key is resolved, and stays redacted across subsequent account syncs until renamed.
 - A request with many stalled credential lookups now gives up within a bounded shared wait instead of waiting `usageTimeoutMs` once per account: after a stalled lookup exhausts one budget, remaining candidates are probed in parallel under a fresh shared `usageTimeoutMs`, and healthy probes that were not chosen stay available for later retries. A switch whose persist, activate, and notify callbacks all hang now runs them concurrently within one `usageTimeoutMs`, and a late activation puts the host back on the current account instead of leaving a rejected one active.
 - An account label or id made only of control or ANSI characters now falls back to `account` instead of leaking raw control characters into status and switch notifications.
 - Overlapping Pi state saves now serialize the freshness check and rename, so an older write cannot replace a newer account choice.
@@ -14,6 +15,10 @@ All notable changes to this project are documented in this file. The format is b
 - Non-string API keys are treated as invalid, including in Pi extra account slots where a non-string stored key now resolves as missing instead of leaving the slot offered as usage unknown, and a non-string `OPENCODE_GO_LABEL` in Pi's `auth.json` falls back to the slot id, instead of throwing while loading status or accounts. Background refresh failures are caught instead of surfacing as unhandled rejections.
 - `onRetry` now syncs the account list (bounded by `usageTimeoutMs`) before checking key rotations and declining OpenCode's retry, so a newly connected account or a re-enabled account with a rotated key keeps the retry; a failed or timed-out sync also leaves the retry intact.
 - `go_accounts` status no longer waits a second `usageTimeoutMs` on a hanging account list when startup (including an in-flight `start()`) has just tried to load it, while status after startup still discovers newly connected accounts.
+
+### Changed
+
+- Removed the unused `RPC_ID` named export from `opencode-go-switch/rpc` (`Contract` remains the public RPC export).
 
 ### Documentation
 

@@ -4679,4 +4679,48 @@ describe("key redaction", () => {
       ambiguousRefusal,
     );
   });
+
+  test("redacts an account label that contains the account's API key across status, switches, and syncs", async () => {
+    const pastedKey = "fake-pasted-key-987654321";
+    const dynamicAccounts = [
+      { id: "cred_alpha", label: `Work ${pastedKey}`, key: pastedKey },
+      { id: "cred_beta", label: "cooper95", key: "fake-key-beta-11111111" },
+    ];
+    const harness = createHarness({
+      accounts: dynamicAccounts,
+      loadAccounts: async () => dynamicAccounts.map(({ id, label }) => ({ id, label, disabled: false })),
+      stored: "cred_beta",
+    });
+    const future = Date.parse("2099-01-01T00:00:00Z");
+    harness.setUsage("cred_alpha", headroom(10, future));
+    harness.setUsage("cred_beta", exhaustedMonthly(future + 86_400_000));
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const req = await sentWith(harness);
+    expect(keyOf(req.request.headers)).toBe(pastedKey);
+    expect(harness.notifications).toHaveLength(1);
+    expect(harness.notifications[0]?.label).toBe("cred_alpha");
+
+    const status = await harness.switcher.status();
+    expect(status).toContain("cred_alpha");
+    expectNoSecrets([pastedKey], status, harness.notifications);
+
+    // Renaming the label to a clean value clears the redaction on the next sync.
+    dynamicAccounts[0] = { id: "cred_alpha", label: "Renamed Work", key: pastedKey };
+    const renamedStatus = await harness.switcher.status();
+    expect(renamedStatus).toContain("Renamed Work");
+    expectNoSecrets([pastedKey], renamedStatus);
+  });
+
+  test("does not redact normal labels when a test key is shorter than 8 characters", async () => {
+    const harness = createHarness({
+      accounts: [{ id: "c1", label: "work1", key: "k1" }],
+    });
+    await harness.switcher.init();
+    await harness.switcher.refresh();
+
+    const status = await harness.switcher.status();
+    expect(status).toContain("work1");
+  });
 });

@@ -112,10 +112,19 @@ function normalizeCredential(credential: UsageCredential | undefined): UsageCred
   return key === credential.key ? credential : { ...credential, key };
 }
 
+/** Minimum key length required before redacting a key accidentally pasted into a host label. */
+const MIN_REDACTED_KEY_LENGTH = 8;
+
+function fallbackAccountLabel(id: string, key?: string): string {
+  const safeId = sanitizeLabel(id);
+  if (safeId !== "" && (key === undefined || !safeId.includes(key))) return safeId;
+  return "account";
+}
+
 function accountLabel(info: AccountInfo): string {
   const label = sanitizeLabel(info.label);
   if (label !== "") return label;
-  return sanitizeLabel(info.id) || "account";
+  return fallbackAccountLabel(info.id);
 }
 
 function requestKey(headers: Headers): string | undefined {
@@ -205,6 +214,7 @@ export function createSwitcher(deps: SwitcherDeps) {
   const invalidations = new WeakMap<Account, number>();
   const digestSecret = randomBytes(32);
   const keyDigests = new Map<string, Buffer | "missing">();
+  const redactedLabelDigests = new Map<string, Buffer>();
 
   const find = (id: string | null): Account | undefined =>
     id === null ? undefined : accounts.find((account) => account.id === id);
@@ -250,6 +260,13 @@ export function createSwitcher(deps: SwitcherDeps) {
     return detached;
   }
 
+  function redactLabelIfContainsKey(account: Account, key: string): void {
+    if (key.length < MIN_REDACTED_KEY_LENGTH || !account.label.includes(key)) return;
+    redactedLabelDigests.set(account.id, keyDigest(account.label));
+    account.label = fallbackAccountLabel(account.id, key);
+    if (current === account.id) currentLabel = account.label;
+  }
+
   function syncKeyDigest(account: Account, digest: Buffer): boolean {
     const previous = keyDigests.get(account.id);
     keyDigests.set(account.id, digest);
@@ -267,7 +284,16 @@ export function createSwitcher(deps: SwitcherDeps) {
     const previous = new Map(accounts.map((account) => [account.id, account] as const));
     const next = new Map<string, Account>();
     for (const info of infos) {
-      const label = accountLabel(info);
+      const rawLabel = accountLabel(info);
+      const redactedDigest = redactedLabelDigests.get(info.id);
+      let label = rawLabel;
+      if (redactedDigest !== undefined) {
+        if (sameDigest(redactedDigest, keyDigest(rawLabel))) {
+          label = fallbackAccountLabel(info.id);
+        } else {
+          redactedLabelDigests.delete(info.id);
+        }
+      }
       const existing = next.get(info.id);
       if (existing !== undefined) {
         existing.label = label;
@@ -286,6 +312,9 @@ export function createSwitcher(deps: SwitcherDeps) {
     accounts = [...next.values()];
     for (const id of keyDigests.keys()) {
       if (!next.has(id)) keyDigests.delete(id);
+    }
+    for (const id of redactedLabelDigests.keys()) {
+      if (!next.has(id)) redactedLabelDigests.delete(id);
     }
     const active = currentAccount();
     if (active !== undefined) currentLabel = active.label;
@@ -330,6 +359,7 @@ export function createSwitcher(deps: SwitcherDeps) {
           markInvalid(account.id);
           return;
         }
+        redactLabelIfContainsKey(account, normalized.key);
         if (syncKeyDigest(account, keyDigest(normalized.key))) rotated = true;
       }),
     );
@@ -372,6 +402,7 @@ export function createSwitcher(deps: SwitcherDeps) {
           account.checkedAt = now;
           return;
         }
+        redactLabelIfContainsKey(account, normalized.key);
         const digest = keyDigest(normalized.key);
         syncKeyDigest(account, digest);
         const revisionBeforeRead = revisionOf(account);
@@ -602,7 +633,10 @@ export function createSwitcher(deps: SwitcherDeps) {
       markInvalid(id);
       return undefined;
     }
-    if (account !== undefined) syncKeyDigest(account, keyDigest(normalized.key));
+    if (account !== undefined) {
+      redactLabelIfContainsKey(account, normalized.key);
+      syncKeyDigest(account, keyDigest(normalized.key));
+    }
     return normalized;
   }
 
